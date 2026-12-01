@@ -60,7 +60,9 @@ class PreferenceRestorer(
         val categoriesByName = allCategories.associateBy { it.name }
         val backupCategoriesById = backupCategories?.associateBy { it.id.toString() }.orEmpty()
         val prefs = preferenceStore.getAll()
-        toRestore.forEach { (key, value) ->
+        toRestore.forEach { preference ->
+            val key = preference.key
+            val value = preference.value ?: return@forEach
             try {
                 when (value) {
                     is IntPreferenceValue -> {

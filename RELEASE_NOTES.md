@@ -13,3 +13,4 @@ files moved. See .github/scripts/release_notes.py.
 ### Improve
 
 ### Fix
+- SyncYomi v2 no longer fails sync when the server returns a preference without a value (key-only / empty proto3 records are skipped instead of aborting the restore)
