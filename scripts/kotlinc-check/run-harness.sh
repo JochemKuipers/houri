@@ -37,6 +37,12 @@ MATCHED=0
 FAILED=0
 RAN=0
 
+# Unlike the pure harnesses below, this preflight walks the Android app overlay's project-local
+# imports and their transitive source closure. It catches deleted helpers/support files without
+# pretending to type-check Android or Compose; a real Gradle build remains authoritative.
+PYTHONDONTWRITEBYTECODE=1 python3 "$REPO_ROOT/scripts/kotlinc-check/check_app_overlay.py" || \
+    die "strict app-overlay import/dependency-closure check failed"
+
 for MAIN in "$HARNESS_DIR"/*Harness.kt; do
     [ -e "$MAIN" ] || continue
     NAME=$(basename "$MAIN" .kt)
@@ -55,9 +61,10 @@ for MAIN in "$HARNESS_DIR"/*Harness.kt; do
              -o -name 'NovelBuiltinFonts.kt' \
              -o -name 'NovelDocument.kt' -o -name 'NovelScrollBridge.kt' \
              -o -name 'NovelNavigation.kt' -o -name 'NovelReaderTheme.kt' -o -name 'NovelBaseUrl.kt' -o -name 'NovelMarkup.kt' \
-             -o -name 'NovelContinuous.kt' -o -name 'NovelInline.kt' \
+             -o -name 'NovelContinuous.kt' -o -name 'NovelInline.kt' -o -name 'NovelInlineCache.kt' \
              -o -name 'NovelPageLayout.kt' -o -name 'PageTurnAnimation.kt' \
-             -o -name 'NovelPlainText.kt' -o -name 'NovelStatusLine.kt' -o -name 'NovelAutoScroll.kt' \
+             -o -name 'NovelPlainText.kt' -o -name 'NovelStatusLine.kt' -o -name 'NovelChapterPage.kt' \
+             -o -name 'NovelAutoScroll.kt' \
         2>/dev/null | sort -u
     )
     # EpubDoctype carries the XXE defence that EpubXmlReader applies, and EpubArchiveUrls is the URL
@@ -88,6 +95,15 @@ for MAIN in "$HARNESS_DIR"/*Harness.kt; do
     if [ "$NAME" = "SyncDeltaHarness" ]; then
         SOURCES=("$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/data/sync/SyncDeltaLogic.kt")
     fi
+    # LibraryUpdateScheduler is the Android-free half of LibraryUpdateJob: source groups are the unit
+    # of parallelism, and the real scheduler is linked here so the Cloudflare regression stays pinned.
+    if [ "$NAME" = "LibraryUpdateHarness" ]; then
+        SOURCES=("$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/data/library/LibraryUpdateScheduler.kt")
+    fi
+    # Custom shortcut artwork precedence is pure policy, so its real source runs without Android too.
+    if [ "$NAME" = "CustomShortcutIconSourceHarness" ]; then
+        SOURCES=("$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/data/personalization/CustomShortcutIconSource.kt")
+    fi
 
     # The OPF metadata harness drives the real pull parser — kxml2, the library Android ships
     # behind `Xml.newPullParser` — so `EpubXmlReader`/`EpubOpfParser`/`EpubTocParser` can run on a
@@ -110,18 +126,41 @@ for MAIN in "$HARNESS_DIR"/*Harness.kt; do
     if [ "$NAME" = "DecodeQueueHarness" ]; then
         SOURCES+=("$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/ui/reader/viewer/webgpu/PriorityDecodeQueue.kt")
     fi
-    # The tile-coverage rule is the answer "the tiles painted this page", which decided whether
-    # the paged viewer drew the page directly at all - the 2026-11-22 black screen. One pure file
-    # in the renderer submodule, no Android imports, compiled here directly for the same reason.
-    if [ "$NAME" = "TileCoverageHarness" ]; then
-        SOURCES+=("$REPO_ROOT/external/webgpuviewer-houri/library/src/main/java/ca/mpreg/webgpuviewer/renderer/TileCoverage.kt")
+    # Corrupt cached pages get one source requery, and split pages must evict both cache keys.
+    if [ "$NAME" = "SourceRequeryHarness" ]; then
+        SOURCES+=("$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/ui/reader/loader/SourceRequeryPolicy.kt")
     fi
-    # The cache switch and the direct path's mip choice are the two rules that replaced the
-    # PowerVR black-screen workaround with a real cache-free pipeline. Both are pure files in
-    # the renderer submodule.
+    if [ "$NAME" = "LoadingPolicyHarness" ]; then
+        SOURCES+=("$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/ui/reader/viewer/webgpu/WebGpuLoadingPolicy.kt")
+    fi
+    if [ "$NAME" = "DecodeBytePolicyHarness" ]; then
+        SOURCES+=("$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/ui/reader/viewer/webgpu/WebGpuDecodeBytePolicy.kt")
+        SOURCES+=("$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/ui/reader/viewer/webgpu/WebGpuImageValidation.kt")
+    fi
+    # The cache switch is the live PowerVR rule retained from the fork. It is a pure renderer file.
     if [ "$NAME" = "TileCachePolicyHarness" ]; then
         SOURCES+=("$REPO_ROOT/external/webgpuviewer-houri/library/src/main/java/ca/mpreg/webgpuviewer/renderer/TileCachePolicy.kt")
-        SOURCES+=("$REPO_ROOT/external/webgpuviewer-houri/library/src/main/java/ca/mpreg/webgpuviewer/renderer/ImageMipPolicy.kt")
+    fi
+    # The shared scalar-filter base packs the same leading floats and zero padding as its four callers.
+    if [ "$NAME" = "FilterUniform16Harness" ]; then
+        SOURCES+=("$REPO_ROOT/external/webgpuviewer-houri/library/src/main/java/ca/mpreg/webgpuviewer/filter/FilterUniform16Packing.kt")
+    fi
+    # Continuous zoom 1 uses content width rather than destination width; test the real formula.
+    if [ "$NAME" = "ContinuousScaleHarness" ]; then
+        SOURCES+=("$REPO_ROOT/external/webgpuviewer-houri/library/src/main/java/ca/mpreg/webgpuviewer/renderer/ContinuousPageScale.kt")
+        SOURCES+=("$REPO_ROOT/external/webgpuviewer-houri/library/src/main/java/ca/mpreg/webgpuviewer/viewer/ContinuousPageWalk.kt")
+    fi
+    # The continuous page walk must wait at an unmeasured page instead of skipping through chapters.
+    if [ "$NAME" = "ContinuousPageWalkHarness" ] || [ "$NAME" = "ContinuousAnchorHarness" ]; then
+        SOURCES+=("$REPO_ROOT/external/webgpuviewer-houri/library/src/main/java/ca/mpreg/webgpuviewer/viewer/ContinuousPageWalk.kt")
+    fi
+    # Loading progress is live content: hold-until-final may hold fast frames, never loading updates.
+    if [ "$NAME" = "HoldUntilFinalHarness" ]; then
+        SOURCES+=("$REPO_ROOT/external/webgpuviewer-houri/library/src/main/java/ca/mpreg/webgpuviewer/viewer/HoldUntilFinalPolicy.kt")
+    fi
+    # Surface teardown is detach-first and once per lifecycle, with no idle render-loop drain.
+    if [ "$NAME" = "SurfaceTeardownHarness" ]; then
+        SOURCES+=("$REPO_ROOT/external/webgpuviewer-houri/library/src/main/java/ca/mpreg/webgpuviewer/renderer/SurfaceTeardownPolicy.kt")
     fi
     # The readback gate: a diagnostic must never be the operation that costs the session its
     # device. PowerVR's transfer engine does exactly that (2026-11-28 M8_4G dump).
@@ -193,11 +232,17 @@ for MAIN in "$HARNESS_DIR"/*Harness.kt; do
     # is covered by check.sh. Compiled directly rather than stubbed - a stub would be a copy, and
     # asserting a copy proves nothing about the thing that runs.
     case "$NAME" in
-        DecodePriorityHarness)
+        DecodePriorityHarness|RenderDemandHarness)
             # The queue itself, generic precisely so this file can link the real class.
             SOURCES+=("$WEBGPU_DIR/PriorityDecodeQueue.kt" "$WEBGPU_DIR/WebGpuDecodePriority.kt") ;;
+        ResidencyHarness)
+            SOURCES+=("$WEBGPU_DIR/WebGpuResidencyPolicy.kt") ;;
+        PageSwapHarness)
+            SOURCES+=("$WEBGPU_DIR/WebGpuPageSwapPolicy.kt") ;;
         StuckLadderHarness)
             SOURCES+=("$WEBGPU_DIR/WebGpuStuckLadder.kt") ;;
+        PageLivenessHarness)
+            SOURCES+=("$WEBGPU_DIR/WebGpuStuckLadder.kt" "$WEBGPU_DIR/RecoveredPageAction.kt") ;;
         SpreadMathHarness)
             SOURCES+=("$WEBGPU_DIR/WebGpuSpreadMath.kt") ;;
         MemoryBudgetHarness)
@@ -221,11 +266,6 @@ for MAIN in "$HARNESS_DIR"/*Harness.kt; do
             ) ;;
         ImageValidationHarness)
             SOURCES+=("$WEBGPU_DIR/WebGpuImageValidation.kt") ;;
-        ExifRotationHarness)
-            # The rotation references the spread dimension clamp, so both files ride along.
-            SOURCES+=("$WEBGPU_DIR/WebGpuExif.kt" "$WEBGPU_DIR/WebGpuSpreadMath.kt") ;;
-        ChapterPreloadGuardHarness)
-            SOURCES+=("$WEBGPU_DIR/ChapterPreloadGuard.kt") ;;
         ColumnWidthHarness)
             SOURCES+=("$WEBGPU_DIR/WebGpuColumnWidth.kt") ;;
         SessionHealthHarness)
@@ -240,6 +280,8 @@ for MAIN in "$HARNESS_DIR"/*Harness.kt; do
             # The provider's gate order, including that the renderer is not probed after an
             # earlier gate has already declined.
             SOURCES+=("$WEBGPU_DIR/WebGpuOffer.kt" "$WEBGPU_DIR/WebGpuHealthPolicy.kt") ;;
+        ArtCnnPolicyHarness)
+            SOURCES+=("$REPO_ROOT/external/webgpuviewer-houri/library/src/main/java/ca/mpreg/webgpuviewer/renderer/ArtCnnPolicy.kt") ;;
         SwapchainRecoveryHarness)
             # The surface-recovery ladder's order and boundaries. Pure, so the real table is linked.
             SOURCES+=("$REPO_ROOT/external/webgpuviewer-houri/library/src/main/java/ca/mpreg/webgpuviewer/renderer/SwapchainRecoveryPolicy.kt") ;;
@@ -249,15 +291,6 @@ for MAIN in "$HARNESS_DIR"/*Harness.kt; do
             # discriminator between a dead device and an ordinary map/buffer failure decides
             # whether the reader recovers or keeps drawing black. Pure, linked from the library.
             SOURCES+=("$REPO_ROOT/external/webgpuviewer-houri/library/src/main/java/ca/mpreg/webgpuviewer/renderer/DeviceLossSignal.kt") ;;
-        DriverWorkaroundPolicyHarness)
-            # Which Dawn toggles a device is created with. The bundled Dawn is Vulkan-only, so the
-            # old "switch PowerVR to OpenGLES" rule could never produce an adapter - the workarounds
-            # are device toggles instead (suballocation off, uploads through a blit). Pure, linked
-            # from the library with the vendor matcher it reuses.
-            SOURCES+=(
-                "$REPO_ROOT/external/webgpuviewer-houri/library/src/main/java/ca/mpreg/webgpuviewer/renderer/DriverWorkaroundPolicy.kt"
-                "$REPO_ROOT/external/webgpuviewer-houri/library/src/main/java/ca/mpreg/webgpuviewer/renderer/TileCachePolicy.kt"
-            ) ;;
         UploadPaceHarness)
             # The upload throttle: a floor between uploads and a longer floor after a device loss,
             # which is what stops a fast scroll re-killing the driver. Pure, linked from the app.
@@ -300,6 +333,9 @@ for MAIN in "$HARNESS_DIR"/*Harness.kt; do
     # dependency additions stay scoped to the harness that needs them instead of raising the cost
     # of every other one-second check.
     FEATURE_CP=""
+    if [ "$NAME" = "LibraryUpdateHarness" ]; then
+        FEATURE_CP=":$COROUTINES"
+    fi
     if [ "$NAME" = "NovelPluginHarness" ]; then
         SOURCES+=("$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/data/novel/NovelPluginCodec.kt")
         SOURCES+=("$REPO_ROOT/source-api/src/commonMain/kotlin/eu/kanade/tachiyomi/source/text/TextPage.kt")

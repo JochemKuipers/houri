@@ -80,6 +80,14 @@ The rule that makes them worth writing: **policy that decides something a user c
 file with no Android import**, so a harness can reach it. `viewer/webgpu/AGENTS.md` lists which
 harness covers what.
 
+For the WebGPU app overlay, `scripts/kotlinc-check/check_app_overlay.py` adds the strict check that
+`check.sh` deliberately cannot provide: every project-local import must resolve to a current project
+declaration/package, and imported project files are scanned transitively from the viewer and its
+reader/loader/settings integration seeds. `run-harness.sh` runs this gate before the pure-JVM
+harnesses. It catches deleted support files/helpers and stale top-level imports, with a self-test for
+those failure classes. It does **not** type-check Android/Compose, external artifacts, generated code
+or member signatures; only a requested real build can do that.
+
 It is also the only thing that catches the **nested-KDoc trap**: Kotlin block comments *nest*, so a
 `` `font/*` `` written inside a KDoc opens a second comment — the file's final `*/` closes *that*
 one, the outer one runs to EOF and silently swallows every declaration after it, and the real build
@@ -284,7 +292,7 @@ ignores Weblate-owned non-base locales), `build_preview` / `build_release` / `bu
 `todo_discord`, `delete_merged_branch`, `pr_label`. All actions SHA-pinned; all build workflows
 gate on `spotlessCheck`. JDK 21 in CI vs JVM 17 target is intentional.
 
-**Beta channel.** Every master push in `build_push` also publishes its preview build to
+**Beta channel.** A master push in `build_push` publishes its preview build to
 `PineappleTwilight/houri-beta` as release `r<commitCount>` (all four MTL ABIs plus the two
 arm64/armeabi no-MTL ones), which the in-app updater reads via `AppUpdateChecker`'s
 `BETA_REPO`. Betas are preview builds — `initWith(release)`, minified — never `assembleDebug`:
@@ -293,10 +301,29 @@ the `BETA_RELEASE_TOKEN` repository secret (a token with release write access to
 the default `GITHUB_TOKEN` cannot reach another repository). Without it the job warns and skips
 so master stays green.
 
+**The beta change gate.** A push only earns a release when the app itself changed.
+`.github/scripts/beta_change_gate.py` compares the tree of the pushed commit with the tree the
+previous beta was built from and looks for code, in *any* language, that ends up in the APK:
+Kotlin, Java, AIDL, C/C++, SQLDelight schemas, ProGuard rules, Gradle version catalogs,
+`AndroidManifest.xml` and submodule pointers all count. Documentation, translations, Android
+resources, images, JSON metadata, test sources, `docs/`, `scripts/` and `.github/` do not — a
+commit touching only those would publish an APK identical to the one testers already have. The
+baseline is the previous *published* beta, so skipped changes accumulate until a release goes
+out; when the baseline is unknown the gate fails open and publishes. A manual dispatch with
+`publish-beta` checked bypasses the gate.
+
+`.github/scripts/beta_baseline.py` finds that baseline. The beta repository also holds legacy
+`2.0.0-alphaN` releases whose tags point at old seeded commits, and the release list is ordered
+by the commit a tag points at — not by publication date — so the first release in the list is an
+alpha release whose name carries no usable sha. The newest beta is therefore the one with the
+highest `r<commit count>`, not the first entry. Both scripts are covered by
+`.github/scripts/test_beta_baseline.py` and `.github/scripts/test_beta_change_gate.py`, which CI
+runs before every build.
+
 Published betas also ping the beta-testers Discord role through `notify-beta-discord`, which
 needs the `BETA_DISCORD_WEBHOOK` secret (a webhook for the beta channel). It is gated on the
-release actually being published, so a missing `BETA_RELEASE_TOKEN` sends nothing; a missing
-webhook prints the payload and skips.
+release actually being published, so a missing `BETA_RELEASE_TOKEN` — or a push the change gate
+skipped — sends nothing; a missing webhook prints the payload and skips.
 
 ## Release notes
 
@@ -357,7 +384,7 @@ Commit messages are for developers; `RELEASE_NOTES.md` is for users. Write both.
 ./gradlew :data:generateSqlDelightInterface  # after .sq / .sqm changes
 ```
 
-**Agent verification checklist:** when a build is requested, run it through `scripts/bugsanitizer/run.sh` (`--agent` for a full step trace); `scripts/kotlinc-check/` is the fast first pass. The default bsan sweep covers `spotlessApply` → `spotlessCheck` → `compileDebugUnitTestKotlin` → `assembleDebug`. State the command *and* the expected result so it can be checked in one pass.
+**Agent verification checklist:** when a build is requested, run it through `scripts/bugsanitizer/run.sh` (`--agent` for a full step trace); `scripts/kotlinc-check/` is the fast first pass. The default bsan sweep covers `spotlessApply` → `spotlessCheck` → `compileDebugUnitTestKotlin` → `app:testMtlDebugUnitTest` → `app:compileNomtlDebugUnitTestKotlin` → `assembleDebug`. The app's unit tests are flavored (`compileMtlDebugUnitTestKotlin` / `compileNomtlDebugUnitTestKotlin`), so the unqualified `compileDebugUnitTestKotlin` never compiles them — the sweep runs the MTL ones and compiles the no-MTL ones. State the command *and* the expected result so it can be checked in one pass.
 
 ---
 
