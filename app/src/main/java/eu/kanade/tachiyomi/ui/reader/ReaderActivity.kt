@@ -82,6 +82,7 @@ import eu.kanade.presentation.reader.NovelSearchDialog
 import eu.kanade.presentation.reader.NovelStatusLineOverlay
 import eu.kanade.presentation.reader.NovelTocDialog
 import eu.kanade.presentation.reader.OrientationSelectDialog
+import eu.kanade.presentation.reader.PageBookmarksDialog
 import eu.kanade.presentation.reader.ReaderContentOverlay
 import eu.kanade.presentation.reader.ReaderPageActionsDialog
 import eu.kanade.presentation.reader.ReaderPageIndicator
@@ -109,6 +110,7 @@ import eu.kanade.tachiyomi.ui.reader.ReaderSetAsCoverResult.Error
 import eu.kanade.tachiyomi.ui.reader.ReaderSetAsCoverResult.Success
 import eu.kanade.tachiyomi.ui.reader.loader.HttpPageLoader
 import eu.kanade.tachiyomi.ui.reader.loader.TextPageLoader
+import eu.kanade.tachiyomi.ui.reader.model.PageBookmarkSelection
 import eu.kanade.tachiyomi.ui.reader.model.ReaderChapter
 import eu.kanade.tachiyomi.ui.reader.model.ReaderPage
 import eu.kanade.tachiyomi.ui.reader.model.ViewerChapters
@@ -118,6 +120,7 @@ import eu.kanade.tachiyomi.ui.reader.setting.ReaderSettingsViewModel
 import eu.kanade.tachiyomi.ui.reader.setting.ReadingMode
 import eu.kanade.tachiyomi.ui.reader.viewer.ReaderProgressIndicator
 import eu.kanade.tachiyomi.ui.reader.viewer.isTextChapter
+import eu.kanade.tachiyomi.ui.reader.viewer.mtlAllowedForMode
 import eu.kanade.tachiyomi.ui.reader.viewer.novel.NovelHighlights
 import eu.kanade.tachiyomi.ui.reader.viewer.novel.NovelSearchViewModel
 import eu.kanade.tachiyomi.ui.reader.viewer.novel.NovelStatusLine
@@ -145,11 +148,13 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.mapLatest
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.sample
 import kotlinx.coroutines.launch
@@ -366,12 +371,36 @@ class ReaderActivity : BaseActivity() {
             .onEach(::setChapters)
             .launchIn(lifecycleScope)
 
-        preferences.highQualityRenderer().changes()
-            .drop(1)
+        // KMK -->
+        // The page told us this series is a strip, whatever its tags said (issue #168). The viewer
+        // that was built for a paged comic cannot show it - a four thousand pixel tall page in a
+        // pager is an unreadable sliver - so the reader is rebuilt once, on the measurement, and
+        // never again for the rest of the session.
+        viewModel.state
+            .map { it.autoWebtoonDetected }
+            .distinctUntilChanged()
+            .filter { it }
+            .onEach {
+                // The manga's own reading mode wins, and so does the translation overlay, which
+                // needs the paged viewer. When the resolved mode did not move there is nothing to
+                // rebuild and nothing to announce.
+                if (viewModel.getMangaReadingMode() == lastViewerReadingMode) return@onEach
+                updateViewer(force = true)
+                viewModel.state.value.viewerChapters?.let(::setChapters)
+                readingModeToast?.cancel()
+                readingModeToast = toast(SYMR.strings.eh_auto_webtoon_snack)
+            }
+            .launchIn(lifecycleScope)
+        // KMK <--
+
+        merge(
+            preferences.highQualityRenderer().changes().drop(1),
+            preferences.webGpuPagedOnly().changes().drop(1),
+        )
             .onEach { _ ->
-                // KMK --> Renderer switch must rebuild even when the mode is unchanged.
+                // KMK --> Renderer switches must rebuild even when the mode is unchanged.
                 // There is no health latch to clear any more: the WebGPU renderer is the
-                // reader's standard viewer, so the switch only decides which viewer this
+                // reader's standard viewer, so the switches only decide which viewer this
                 // session uses.
                 updateViewer(force = true)
                 // KMK <--
@@ -438,7 +467,6 @@ class ReaderActivity : BaseActivity() {
                     readerState = viewModel.state,
                     onChangeReadingMode = viewModel::setMangaReadingMode,
                     onChangeOrientation = viewModel::setMangaOrientationType,
-                    resolveReadingMode = { ReadingMode.fromPreference(viewModel.getMangaReadingMode(resolveDefault = true)) },
                 )
             }
 
@@ -455,8 +483,12 @@ class ReaderActivity : BaseActivity() {
                     )
                 }
 
-                // KMK --> The MTL overlay is compiled out on the no-MTL variant.
-                if (!BuildConfig.IS_NOMTL) {
+                // KMK --> The MTL overlay is compiled out on the no-MTL variant and hidden where MTL
+                // does not run: continuous readers display the untouched source pages.
+                if (
+                    !BuildConfig.IS_NOMTL &&
+                    mtlAllowedForMode(ReadingMode.isWebtoonType(viewModel.getMangaReadingMode()))
+                ) {
                     MtlTranslationOverlay(
                         mangaId = state.manga?.id,
                         chapterId = state.currentChapter?.chapter?.id,
@@ -552,6 +584,17 @@ class ReaderActivity : BaseActivity() {
                     )
                 }
 
+                is ReaderViewModel.Dialog.PageBookmarks -> {
+                    // KMK --> Individual chapter-page bookmarks; chapter bookmarks live separately in the app bar.
+                    PageBookmarksDialog(
+                        bookmarks = (state.dialog as ReaderViewModel.Dialog.PageBookmarks).bookmarks,
+                        onDismissRequest = onDismissRequest,
+                        onOpenBookmark = ::openPageBookmark,
+                        onDeleteBookmark = viewModel::deletePageBookmark,
+                    )
+                    // KMK <--
+                }
+
                 is ReaderViewModel.Dialog.PageActions -> {
                     ReaderPageActionsDialog(
                         onDismissRequest = onDismissRequest,
@@ -581,6 +624,12 @@ class ReaderActivity : BaseActivity() {
                         // KMK -->
                         getCoverEditUri = viewModel::getCoverEditUri,
                         onSetAsCoverFromUri = viewModel::setCoverFromUri,
+                        // Per-page bookmarks are separate from chapter bookmarks/read state.
+                        pageBookmarked = (state.dialog as ReaderViewModel.Dialog.PageActions).pageBookmarked,
+                        onTogglePageBookmark = {
+                            viewModel.togglePageBookmark((state.dialog as ReaderViewModel.Dialog.PageActions).page)
+                        },
+                        onOpenPageBookmarks = viewModel::openPageBookmarks,
                         // KMK <--
                     )
                 }
@@ -1713,6 +1762,16 @@ class ReaderActivity : BaseActivity() {
         // exist first. updateViewer is a no-op once a viewer is built for the same reading mode,
         // so the chapter-change path costs nothing here.
         updateViewer()
+        // KMK -->
+
+        // KMK --> A novel viewer is bound to the archive of the chapter it was built for, and
+        // the viewer survives chapter changes. Switching to another book (a chapter per file)
+        // read the new pages through the old EPUB's loader and left the previous chapter's text
+        // on screen (issue #173), so the viewer is rebuilt when the loader changes.
+        val novelViewer = viewModel.state.value.viewer as? NovelWebViewer
+        if (novelViewer != null && novelViewer.chapterLoader !== viewerChapters.currChapter.pageLoader) {
+            updateViewer(force = true)
+        }
         // KMK <--
         binding.readerContainer.removeView(loadingIndicator)
         // SY -->
@@ -1784,6 +1843,29 @@ class ReaderActivity : BaseActivity() {
         val page = currentChapter.pages?.getOrNull(index) ?: return
         viewer.moveToPage(page)
     }
+
+    // KMK --> Open a saved per-page bookmark through the common Viewer.moveToPage seam.
+    private fun openPageBookmark(bookmark: PageBookmarkListItem) {
+        viewModel.closeDialog()
+        if (viewModel.state.value.currentChapter?.chapter?.id == bookmark.chapterId) {
+            moveToSourcePageIndex(bookmark.pageIndex)
+            return
+        }
+        lifecycleScope.launch {
+            if (viewModel.openPageBookmark(bookmark)) {
+                moveToSourcePageIndex(bookmark.pageIndex)
+            }
+        }
+    }
+
+    private fun moveToSourcePageIndex(sourcePageIndex: Int) {
+        val viewer = viewModel.state.value.viewer ?: return
+        val currentChapter = viewModel.state.value.currentChapter ?: return
+        val pages = currentChapter.pages.orEmpty()
+        val page = PageBookmarkSelection.selectSourcePageTarget(pages, sourcePageIndex) ?: return
+        viewer.moveToPage(page)
+    }
+    // KMK <--
 
     /**
      * Tells the presenter to load the next chapter and mark it as active. The progress dialog

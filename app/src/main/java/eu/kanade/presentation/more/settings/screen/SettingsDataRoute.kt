@@ -61,6 +61,7 @@ import eu.kanade.tachiyomi.data.export.LibraryExporter
 import eu.kanade.tachiyomi.data.export.LibraryExporter.ExportOptions
 import eu.kanade.tachiyomi.data.export.LibraryInteropExporter
 import eu.kanade.tachiyomi.data.export.LibraryInteropFormat
+import eu.kanade.tachiyomi.ui.storage.StorageOverviewRoute
 import eu.kanade.tachiyomi.util.system.DeviceUtil
 import eu.kanade.tachiyomi.util.system.toast
 import exh.log.xLogE
@@ -120,11 +121,19 @@ data object SettingsDataRoute : NavKey, SearchableRoute {
     override fun getPreferences(): List<Preference> {
         val backupPreferences = globalAppGraph.backupPreferences
         val storagePreferences = globalAppGraph.storagePreferences
+        val backStack = LocalBackStack.current
 
         val syncPreferences = remember { globalAppGraph.syncPreferences }
         val syncService by syncPreferences.syncService().collectAsState()
 
         return persistentListOf(
+            // KMK --> Detailed per-entry storage consumption, filtering and cleanup.
+            Preference.PreferenceItem.TextPreference(
+                title = stringResource(KMR.strings.storage_overview),
+                subtitle = stringResource(KMR.strings.storage_overview_summary),
+                onClick = { backStack.add(StorageOverviewRoute) },
+            ),
+            // KMK <--
             getStorageLocationPref(storagePreferences = storagePreferences),
             Preference.PreferenceItem.InfoPreference(stringResource(MR.strings.pref_storage_location_info)),
 
@@ -594,7 +603,7 @@ data object SettingsDataRoute : NavKey, SearchableRoute {
                 // branch-lambda alternative, and `when` subjects have no implicit `it`.
                 when (val result = databaseExporter.export(uri)) {
                     DatabaseExporter.Result.Success -> context.toast(KMR.strings.database_export_success)
-                    // The checkpoint is what keeps recent writes out of the exported file, so
+                    // A failed VACUUM INTO means there is no consistent snapshot to export, so
                     // refusing is the only honest outcome here.
                     DatabaseExporter.Result.SnapshotUnavailable ->
                         context.toast(KMR.strings.database_export_checkpoint_failed)
@@ -613,7 +622,7 @@ data object SettingsDataRoute : NavKey, SearchableRoute {
                 categories = categories,
                 onConfirm = { options ->
                     exportOptions = options
-                    saveFileLauncher.launch("houri_library.csv")
+                    saveFileLauncher.launch("hyoukan_library.csv")
                 },
                 onDismissRequest = { showDialog = false },
             )

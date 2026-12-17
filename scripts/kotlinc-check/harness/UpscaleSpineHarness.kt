@@ -10,6 +10,7 @@ import upscale.core.UpscalePreset
 import upscale.identity.UpscaleIdentity
 import upscale.policy.ModelCandidate
 import upscale.policy.PolicyInput
+import upscale.policy.UpscaleEnablement
 import upscale.policy.UpscaleConfig
 import upscale.policy.UpscalePlan
 import upscale.policy.UpscalePolicy
@@ -49,6 +50,8 @@ fun main() {
         native: Boolean = true,
         vulkan: Boolean = true,
         npu: Boolean = false,
+        ncnn: Boolean = true,
+        onnx: Boolean = true,
         models: List<ModelCandidate> = listOf(ModelCandidate("realcugan-2x", 2, "NCNN")),
         ready: (String) -> Boolean = { true },
     ) = PolicyInput(
@@ -61,7 +64,9 @@ fun main() {
         nativeAvailable = native,
         vulkanAvailable = vulkan,
         npuAvailable = npu,
-        modelsFor = { _, _ -> models },
+        ncnnAvailable = ncnn,
+        onnxAvailable = onnx,
+        modelsFor = { _, format -> models.filter { it.format == format } },
         modelReady = ready,
     )
 
@@ -69,6 +74,64 @@ fun main() {
     val disabledPlan = UpscalePolicy.plan(disabled, input())
     check("disabled plan is empty", disabledPlan.isEmpty)
     check("disabled plan carries the reason", disabledPlan.skipReason == "upscaling disabled")
+
+    // ---- enablement: global -> per-manga -> category -> default ----
+    check(
+        "global off wins over every opt-in",
+        !UpscaleEnablement.resolve(
+            UpscaleConfig(enabled = false, defaultForNewEntries = true, perMangaOverride = { true }),
+            mangaId = 1L,
+            categoryOverride = true,
+        ),
+    )
+    check(
+        "per-manga opt-in beats category opt-out and default off",
+        UpscaleEnablement.resolve(
+            UpscaleConfig(enabled = true, defaultForNewEntries = false, perMangaOverride = { true }),
+            mangaId = 1L,
+            categoryOverride = false,
+        ),
+    )
+    check(
+        "per-manga opt-out beats category opt-in and default on",
+        !UpscaleEnablement.resolve(
+            UpscaleConfig(enabled = true, defaultForNewEntries = true, perMangaOverride = { false }),
+            mangaId = 1L,
+            categoryOverride = true,
+        ),
+    )
+    check(
+        "category opt-in beats default off",
+        UpscaleEnablement.resolve(
+            UpscaleConfig(enabled = true, defaultForNewEntries = false, perMangaOverride = { null }),
+            mangaId = 1L,
+            categoryOverride = true,
+        ),
+    )
+    check(
+        "category opt-out beats default on",
+        !UpscaleEnablement.resolve(
+            UpscaleConfig(enabled = true, defaultForNewEntries = true, perMangaOverride = { null }),
+            mangaId = 1L,
+            categoryOverride = false,
+        ),
+    )
+    check(
+        "unset overrides inherit default on",
+        UpscaleEnablement.resolve(
+            UpscaleConfig(enabled = true, defaultForNewEntries = true, perMangaOverride = { null }),
+            mangaId = 1L,
+            categoryOverride = null,
+        ),
+    )
+    check(
+        "unset overrides inherit default off",
+        !UpscaleEnablement.resolve(
+            UpscaleConfig(enabled = true, defaultForNewEntries = false, perMangaOverride = { null }),
+            mangaId = 1L,
+            categoryOverride = null,
+        ),
+    )
 
     val enabledConfig = UpscaleConfig(enabled = true)
     val animatedPlan = UpscalePolicy.plan(enabledConfig, input(animated = true))
@@ -91,6 +154,10 @@ fun main() {
     check("AUTO starts with a native step", auto.steps.first() is UpscalePlan.Step.Native)
     check("AUTO ends with the resample fallback", auto.steps.last() is UpscalePlan.Step.Simple)
 
+    val webgpu = UpscalePolicy.plan(enabledConfig, input(readerKind = ReaderKind.WEBGPU))
+    check("WebGPU pages use the full-page native planner", webgpu.steps.first() is UpscalePlan.Step.Native)
+    check("WebGPU pages retain the ordinary fallback", webgpu.steps.last() is UpscalePlan.Step.Simple)
+
     val nativeOnly = UpscalePolicy.plan(
         UpscaleConfig(enabled = true, mode = UpscaleMode.NATIVE, backendPref = BackendPref.AUTO),
         input(),
@@ -105,6 +172,27 @@ fun main() {
     val noVulkanBackends = noVulkan.steps.filterIsInstance<UpscalePlan.Step.Native>().map { it.backendPref }
     check("no-vulkan plan skips VULKAN", BackendPref.VULKAN !in noVulkanBackends)
     check("no-vulkan plan keeps CPU", BackendPref.CPU in noVulkanBackends)
+
+    val bothModelFormats = listOf(
+        ModelCandidate("realcugan-2x", 2, "NCNN"),
+        ModelCandidate("realcugan-2x-onnx", 2, "ONNX"),
+    )
+    val x86Auto = UpscalePolicy.plan(
+        UpscaleConfig(enabled = true, mode = UpscaleMode.AUTO, backendPref = BackendPref.AUTO),
+        input(vulkan = false, npu = false, ncnn = false, onnx = true, models = bothModelFormats),
+    )
+    val x86Native = x86Auto.steps.filterIsInstance<UpscalePlan.Step.Native>()
+    check("x86 Auto goes directly to CPU ONNX", x86Native.map { it.format } == listOf("ONNX"))
+    check("x86 Auto does not plan a dead NCNN step", x86Native.none { it.format == "NCNN" })
+    check("x86 Auto retains simple fallback", x86Auto.steps.last() is UpscalePlan.Step.Simple)
+
+    val armAuto = UpscalePolicy.plan(
+        UpscaleConfig(enabled = true, mode = UpscaleMode.AUTO, backendPref = BackendPref.AUTO),
+        input(vulkan = false, npu = false, ncnn = true, onnx = false, models = bothModelFormats),
+    )
+    val armNative = armAuto.steps.filterIsInstance<UpscalePlan.Step.Native>()
+    check("ARM Auto retains CPU NCNN", armNative.map { it.format } == listOf("NCNN"))
+    check("ARM Auto does not plan an absent ONNX step", armNative.none { it.format == "ONNX" })
 
     val npuPlan = UpscalePolicy.plan(
         UpscaleConfig(enabled = true, mode = UpscaleMode.NATIVE, backendPref = BackendPref.NPU),
@@ -148,6 +236,15 @@ fun main() {
     check("different model → different key", keyA != keyModel)
     check("different artifact hash → different key", keyA != keyArtifacts)
     check("different factor → different key", keyA != keyFactor)
+    check(
+        "channel-order corrections invalidate pages cached with swapped channels",
+        UpscaleIdentity.KEY_VERSION == "upscale-cache-v5",
+    )
+    check("one-core inference stays single threaded", upscale.policy.upscaleNativeWorkerThreads(1) == 1)
+    check("dual-core inference leaves a UI core", upscale.policy.upscaleNativeWorkerThreads(2) == 1)
+    check("quad-core inference leaves render headroom", upscale.policy.upscaleNativeWorkerThreads(4) == 2)
+    check("eight-core inference is capped", upscale.policy.upscaleNativeWorkerThreads(8) == 4)
+    check("large-core inference remains capped", upscale.policy.upscaleNativeWorkerThreads(32) == 4)
 
     val simpleKey = UpscaleIdentity.simpleKey(a, 2f, "BICUBIC", "SIMPLE")
     val simpleKeyAlgo = UpscaleIdentity.simpleKey(a, 2f, "NEAREST", "SIMPLE")
@@ -208,6 +305,25 @@ fun main() {
         check("Served event is a display serve", served?.prefetched == false)
         check("Served event carries the cache key", served?.cacheKey == "key")
         check("Served event carries elapsed", served?.elapsedMs == 42L)
+
+        // A run that declares its page total gets a determinate progress ring.
+        check("no total, no progress", hub.chapterStatus(7L, 8L)?.progressPercent == null)
+        hub.markTotal(7L, 8L, total = 4)
+        check("declared total starts at zero", hub.chapterStatus(7L, 8L)?.progressPercent == 0)
+        hub.markDone(7L, 8L, 0, "ncnn", null, 1, fromCache = false)
+        check("settled page advances progress", hub.chapterStatus(7L, 8L)?.progressPercent == 25)
+        hub.markSkipped(7L, 8L, 1, "too small")
+        hub.markFailed(7L, 8L, 2, "ort", "boom")
+        check("skipped and failed pages are settled", hub.chapterStatus(7L, 8L)?.progressPercent == 75)
+        hub.markRunning(7L, 8L, 3, "ncnn")
+        check("a running page is not settled", hub.chapterStatus(7L, 8L)?.progressPercent == 75)
+        // A concurrent reader may settle more pages than the run declared.
+        hub.markDone(7L, 8L, 4, "ncnn", null, 1, fromCache = false)
+        hub.markDone(7L, 8L, 5, "ncnn", null, 1, fromCache = false)
+        check("progress is capped", hub.chapterStatus(7L, 8L)?.progressPercent == 100)
+        hub.markTotal(7L, 8L, total = 0)
+        check("clearing the total hides the ring", hub.chapterStatus(7L, 8L)?.progressPercent == null)
+        check("pages stay for the HUD", hub.chapterStatus(7L, 8L)?.upscaledCount == 3)
 
         hub.clear()
         check("clear resets totals", hub.totals.value.served == 0)

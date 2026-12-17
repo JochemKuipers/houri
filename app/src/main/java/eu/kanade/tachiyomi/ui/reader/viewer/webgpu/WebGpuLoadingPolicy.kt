@@ -23,6 +23,12 @@ internal fun loadingProgressPercent(progress: Float): Int =
 
 internal data class LoadingPageFootprint(val width: Int, val height: Int)
 
+/** First-viewport loading chrome geometry, in the Compose page's own units. */
+internal data class ContinuousLoadingLayout(
+    val firstViewportHeight: Float,
+    val contentScale: Float,
+)
+
 /**
  * Aspect-preserving page dimensions for a continuous placeholder. The capture is capped, while
  * v60's width-fit slot math restores the true display height instead of reflowing on decode.
@@ -40,11 +46,16 @@ internal fun predictedLoadingFootprint(
     )
 }
 
-/** First-viewport loading chrome geometry, in the Compose page's own units. */
-internal data class ContinuousLoadingLayout(
-    val firstViewportHeight: Float,
-    val contentScale: Float,
-)
+/**
+ * The loading chrome's frame height: the page's first viewport once it is measured, or the
+ * viewport itself while the page is still unsized. A zero-height frame clipped the icon,
+ * percentage and stage away exactly while a new page had nothing else on screen.
+ */
+internal fun loadingChromeHeight(layout: ContinuousLoadingLayout, viewportHeight: Float): Float {
+    val known = layout.firstViewportHeight
+    if (known.isFinite() && known > 0f) return known
+    return viewportHeight.takeIf { it.isFinite() && it > 0f } ?: 0f
+}
 
 /** Resolve the viewport width that actually fits the continuous content column. */
 internal fun continuousLoadingViewportWidth(

@@ -37,12 +37,11 @@ small `// KMK -->` islands call the Hyoukan layer outside it.
 | `HyoukanWebGpuZoom.kt`, `WebGpuImageValidation.kt` | Pure zoom geometry, rotate-to-fit and byte/pixel validation |
 | `WebGpuSpreadHeightMatch.kt`, `HyoukanWebGpuSpreadState.kt` | Dual-page height matching with budget-gated original bytes |
 | `HyoukanWebGpuMemory.kt`, `WebGpuMemoryBudget.kt` | Live pressure sampling, byte-budget eviction, tile shed/recovery |
-| `HyoukanWebGpuRestore.kt`, `WebGpuReadingPositionStore.kt` | Generation-scoped paged/continuous restore and the versioned on-disk position format |
+| `HyoukanWebGpuRestore.kt`, `WebGpuReadingPositionStore.kt`, `ReadingPositionSaveGate.kt` | Fine-page paged/continuous restore, measured-placeholder readiness and versioned persistence with forced final saves |
 | `HyoukanWebGpuDiagnostics.kt`, `WebGpuDiagnostics.kt` | Draw/present/recovery facts → bounded session verdict and in-app log |
-| `HyoukanWebGpuPageWindow.kt` | Split-list watch and compatibility window primitives; live v60 links replace the old parallel page graph |
 
-`WebGpuViewer` still implements the Activity-facing `Viewer` hooks. `onActivityStop()` saves the
-position and selects the idle memory cadence; `onActivityStart()` re-samples; `onMemoryPressure()`
+`WebGpuViewer` still implements the Activity-facing `Viewer` hooks. `onActivityStop()` force-saves the
+final position past the ordinary throttle and selects the idle memory cadence; `onActivityStart()` re-samples; `onMemoryPressure()`
 runs the same byte-budget path as the monitor. The hooks are defaults on other viewers.
 
 **`Viewer` gained three audience hooks (KMK).** The activity is the only thing that knows when it
@@ -105,6 +104,18 @@ sizes the column box, and exposes a *normalised* position where forward is alway
 right-to-left and scrolls toward **negative** offsets. The host never learns the sign, only
 `pagedForwardIsLeft` for the tap zones and swipe direction.
 
+**A paged turn's verdict is `NovelTurnPolicy.pagedTurnVerdict`.** `m:0` is an edge verdict
+(`Verdict.Document`) and turns the document; `m:1` is `Verdict.Page`; a `null`, blank, malformed or
+unreachable reply is `Verdict.Reboot`, **not** a silent no-op. Recovery re-runs the bridge's
+idempotent `setup(columns)`, which re-measures, re-publishes `screens`, preserves the reader's
+fraction and returns the document to a turnable state; a captured page-turn snapshot is recycled on
+every outcome. `KmkPaged` registers its `resettle` listeners (resize; `document.fonts.ready`)
+*before* its first measurement attempt and `measure()` — not `setup` — sets `ready`, so a document
+that measured too early recovers on any later resize, late font, host `setup` or host-initiated
+re-turn; `resettle` re-publishes `screens`. One-screen sections answer `m:0` on both edges;
+chapter/section boundaries are `Verdict.Document`, which calls `advanceDocument` / `retreatDocument`.
+Both taps and horizontal flings reach `step` → `stepPaged`. `EpubTurnRecoveryHarness` pins this.
+
 Everything the continuous layer does is inert in a paged document: no probe (nothing scrolls for
 it to watch), no appends (a reflowed column box would renumber the reader's page), no stuck-edge
 tracking. Position arrives from the turns themselves; read-ahead warms the next document's markup
@@ -152,6 +163,7 @@ The reader's preferences are layered on as an injected stylesheet; the document 
 | `NovelDocument.kt` | Turns one spine item's XHTML into a document the engine can be handed |
 | `NovelPageLayout.kt` | The book as discrete pages: the column CSS, the `KmkPaged` bridge script, and the pure parsers for its replies. Pure |
 | `NovelContinuous.kt` | The book as one continuous scroll: segment markers, the probe, append/prepend/trim/seek scripts. Pure strings |
+| `NovelWindowGrowth.kt` | Holds the growth coroutine open until the asynchronous WebView callback finishes its window bookkeeping. Pure coroutines |
 | `NovelInline.kt` | Rewrites a document's images and stylesheets into `data:` URIs. Pure |
 | `NovelBaseUrl.kt` | Absolute HTTP(S) `TextPage.baseHref` handling for webnovels/plugins; EPUB sources keep their own mapping. Pure |
 | `NovelMarkup.kt` | Render-time plain-text/image transforms and their inline-cache identity. Pure; this is where Show images is applied in both directions |
@@ -245,7 +257,30 @@ simply omitted when null.
 
 **`!important` everywhere on purpose.** An EPUB stylesheet sets `font-size` on `body` or a class; on
 specificity grounds those win over a host rule and the user's font size silently does nothing. This is
-the single most common complaint about EPUB readers.
+the single most common complaint about EPUB readers. The paragraph-margin pair is the one exception
+inside tables: `NovelTypographyCss` emits a later zero-margin rule for prose elements in table cells,
+so every one-line row does not inherit the same tall paragraph block. Font size and line height still
+apply there, and active custom CSS keeps ownership of table margins. `TypographyHarness` covers it.
+
+**The size ladder stops at the text-bearing set; headings keep their own scale.** Forcing
+`--kmk-font-size` onto `h1`–`h6` flattened every heading to the body size, so a book's whole
+hierarchy vanished (reported as "heading tags do not work"). The base size still reaches them
+through `html`/`body`, so relative heading CSS and the engine's own defaults scale with the
+reader's font size; only line-height is asserted on them. `TypographyHarness` pins that the
+ladder line carries no heading selector.
+
+Long unbroken prose and `<pre>` content use `overflow-wrap: anywhere`; preformatted blocks also use
+`white-space: pre-wrap`, preserving whitespace without letting a line escape the column and disappear
+under the paged view's `overflow: hidden`. Do not replace this with unconditional
+`word-break: break-word`, which breaks CJK and ruby layout. The rules remain present in custom-CSS
+mode, with the reader's later custom sheet still able to override them deliberately.
+`NovelTypographyCssTest` covers default and custom-CSS emission.
+
+**The reader can hand the flow back to the book.** `novelPrefs.followPublisherCss` (off by default)
+makes the sheet yield exactly as an active custom-CSS sheet does: no ladder, no paragraph margin
+pair, no `!important` on the body's colour, line-height, tracking, alignment or family, while the
+page frame stays. It exists so a book's own heading colours, per-class sizes and margins render as
+designed (issue #176), and force dark still keeps the ladder.
 
 **The base URL is per document, and it is the highest-consequence detail in the folder.** For an EPUB
 it comes from `TextPage.baseHref` through `TextBaseUrlSource`, which maps the spine item to the
@@ -305,7 +340,11 @@ which is the point of this rule: intercepted subresource loading is the one link
 that can fail without a single log line, and it has now failed three times. So the references a
 reader actually reads — `<img>`, SVG `<image>`, and `<link rel="stylesheet">` with the `url()`s
 inside it — are resolved and embedded into the document itself before it is handed over, travelling
-the same channel as the text, which has never once failed to arrive. Per-resource and per-document
+the same channel as the text, which has never once failed to arrive. That set includes every
+reference a document can fetch through a tag the engine reads: `srcset` candidate lists on
+`<img>` and `<source>` (the engine picks from them before `src`, and an appended fragment has no
+base to resolve them against, which is exactly how "some images do not render" happens), and the
+`url()`s of an inline `<style>` as well as a linked one. Per-resource and per-document
 ceilings degrade oversized books to the streaming path rather than to a missing chapter — the
 reference is re-spelled *absolute* for that path to answer (a relative one in an appended fragment
 would resolve against the live document's directory; see the inlining-cache rule below) — and
@@ -388,7 +427,20 @@ something different on every device and at every font size; `NovelProgress.Posit
 (`documentIndex:characterOffset:characterLength`) is stable across all of them. Chapters are weighted
 by character length so a book with 200 one-paragraph interstitial files does not read as 2% done.
 Persisted per chapter in a `__PRIVATE_` preference, not a column: it is a property of how a document
-happens to lay out today, not of the chapter, and losing it costs one lost position.
+happens to lay out today, not of the chapter, and losing it costs one lost position. A document that
+fits entirely in one viewport reports fraction **1**, not 0, in the continuous probe and both scroll
+bridges: it is already fully visible, and the final short section must not leave whole-book progress at
+`(lastIndex / documentCount)` forever. `DocumentHarness` pins all three script answers.
+
+**Incognito does not write the independent position store.** `persistPosition` checks the shared
+`shouldPersistReadingPosition` before its threshold and `novelPrefs.setPosition`, so the old document
+and character anchor survive the private session. WebGPU's independent store uses the same guard.
+`NovelIncognitoPositionTest` and `WebGpuIncognitoPolicyTest` pin both sides.
+
+**Marking a chapter unread resets the novel position store too.** `SetReadStatus` clears the
+chapter's stored `NovelProgress.Position` beside the database update: the position lives in a
+private preference, so the `last_page_read` reset alone left a book reopening where it was left
+(issue #175). A chapter with no stored position writes nothing.
 
 **The top progress indicator is whole-entry and read-only.** `NovelWebViewer.bookProgressPercent`
 feeds `NovelBookProgressIndicator` in `ReaderAppBars`, outside the animated controls so it remains
@@ -415,6 +467,19 @@ so the partial last page is reachable. The existing `f` remains unchanged for po
 and Page count both enabled, the line reads `Chapter 43 (1/11)`;
 the new enum field is appended so stored field ordinals remain compatible, and all status-line
 placement/visibility defaults stay opt-in.
+
+Switching the **Page count** field on obliges a republish. `NovelWebViewer.pageCountJob` watches
+`statusFieldsPref`, and only an absent→present change of the Page field
+(`NovelPageGeometry.republishOnFieldChange`; no other field change, no re-trigger while it is
+already on, no request when it is switched off) calls `republishChapterPage`, which re-asks the
+document already laid out: `NovelContinuous.PUBLISH_CHAPTER_PAGE` (one-shot; reuses
+`measureChapterPage`, publishes `pf`/`n`, publishes nothing when the section has not laid out, no
+new listeners) in continuous mode, `KmkPaged.setup(columns)` in paged and double. Document side
+carries `window.KmkEpoch`; host side re-checks `documentRequest`. `NovelPageGeometry.pageCountOf`
+is the one value rule (`1/11`, `5/11`, `11/11`, single-screen `1/1`, `current/total`, nothing
+before measurement, nothing invented); `NovelPageGeometry.republishFor` picks the re-ask per
+layout. `PAGE_STATUS_SCRIPT`, reflow triggers, `onPaged`, `scrollFraction` and `renderDocument`'s
+reset are unchanged.
 
 **The viewer subscribes to `NovelTypographyPreferences.changes()` itself.** Read once at construction
 so the first document is never painted unstyled, then observed for the rest of its life — otherwise the
@@ -461,6 +526,13 @@ scroll past the end of the *book* — where no append can answer — turns to th
 the continuous manga reader runs off its last page; mid-book, "nowhere to scroll" means an append
 has not landed, and is not a turn. A tap, a button or a contents jump re-renders fresh and starts a
 new window on purpose.
+
+Two rules keep that window cheap. The probe is paced (`NovelContinuous.ProbePacer`): at most one
+round trip is in flight and at most one per interval, because the probe reads laid-out geometry
+and a fling would otherwise queue several behind a slow answer, each repeating the same layout
+pass. And an appended segment carries its head styles only once per window (`bodyFragment`'s
+seen set): the same publisher sheet rides every spine item, and re-applying it restyles the
+whole window for no visible change. `DocumentHarness` covers both.
 
 The settings UI for all of the above is the **Reading appearance** tab in `ReaderSettingsDialog`
 (`NovelTypographySettingsPage`), offered only while the open chapter is text — the same signal that
@@ -562,6 +634,8 @@ with `NovelContinuous.isStale` and drops, instead of moving `windowFirst`/`windo
 that just ended, or worse, letting a stale *prepend* scroll the reader with its own compensation. The
 render also cancels the window job in flight, for everything that has not left yet.
 
+**Queueing a growth script is not completing it.** `evaluateJavascript` returns before its callback, so a growth coroutine that ends after queueing leaves `windowJob.isActive` false while the DOM mutation is still pending. A second near-edge probe then selects the same `windowLast + 1` / `windowFirst - 1` and repeats the section (issue #177). `runNovelGrowthScript` keeps that job suspended until the callback has finished the window bookkeeping and called `onComplete`; append and prepend both go through it. `DocumentHarness` and `NovelContinuousGrowthTest` drive two probes across that pending-callback gap and assert strictly ordered, duplicate-free segment indexes.
+
 **A contents entry for another chapter is shown, not dropped.** A whole-book contents points at files
 the open chapter never loaded. Those rows render disabled (`NovelTocEntry.reachable`) so the structure
 of the book stays visible; silently doing nothing on tap reads as a broken button.
@@ -607,8 +681,15 @@ that can decide from chapter content would otherwise be consulted before there w
 on and decline, and nothing would rebuild it later. `ReaderActivity.setChapters` calls back in.
 
 **The chosen renderer is logged.** `updateViewer` logs which viewer it built and whether the chapter
-was text. A wrong choice is invisible from the UI — the reader opens, the app bar looks right, the
-page is blank — so that line is what makes the next report diagnosable instead of a guessing game.
+was text. A wrong choice is invisible from the UI - the reader opens, the app bar looks right, the
+page is blank - so that line is what makes the next report diagnosable instead of a guessing game.
+
+**The novel viewer is chapter-scoped even though the reader reuses viewers.** `NovelWebViewer` is
+built around one chapter's `TextPageLoader` and its archive resource source, so `setChapters`
+rebuilds it when the incoming chapter's loader is not the one it was built with (issue #173: a
+switch to another book left the previous chapter's text on screen, because the new pages were read
+through the old EPUB's loader). Do not make the loader a settable field to dodge the rebuild: the
+WebView's resource interception is bound to the same archive lease.
 
 **The novel viewer turns chapters itself.** It has no transition page to draw the way the pager and
 webtoon viewers do, so reaching a chapter boundary goes through `ReaderViewModel.goToAdjacentChapter`,
@@ -631,13 +712,15 @@ reserved `https://book.internal/` origin — see `EpubArchiveUrls` in `core/arch
 document actually reads, inlined into it by `NovelInline` (see above: the inliner and the server
 read the same archive lease).
 
-## Page splitting
+## Large-image tiling (no page splitting)
 
-A page too tall for the decoder is cut into segments by `HttpPageLoader` and **replaces** its parent
-in the chapter's list, mid-session. `ReaderChapter.pageListVersion` is how the viewers learn; the
-mechanics are in `model/SplitPageIndex.kt` (`internal`), `ReaderChapter.replacePages` (identity
-indexes) and `WebGpuPages`→`WebGpuPageModel.linkedNeighbour`. Anything that walks the page chain
-must handle a page that is no longer in the list.
+`HttpPageLoader` keeps one dense `ReaderPage` per source image, however tall it is. Pinned Mihon has
+no app-level split path, and the decoder plus WebGPU renderer already handle large images: the
+decoder produces the full pixels and `Mipmap` divides anything above the device's texture limit into
+GPU tiles. Do not reintroduce source-page segments or synthetic page indexes; they rewrite the
+reader's geometry and navigation for a problem the image layer owns. `ReaderChapter.pageListVersion`
+still announces wholesale chapter-list publication. Legacy `#segment-N` cache keys may remain from
+older builds, so cache eviction and source requery retain their cleanup support.
 
 ## Pager / webtoon split
 
@@ -658,6 +741,38 @@ tall page arrived; then it crashed with
 the MPReg decoder. **Do not delete it as unused code** — nothing in Kotlin calls it, only the
 library's bytecode does, and the R8 keep rule exists for the same reason. If SSIV is ever replaced
 with a build whose tile decoder uses `BitmapRegionDecoder`, the bridge goes with it.
+
+## How the reader picks a strip viewer (KMK)
+
+The reader used to ask the entry's tags whether a series was a long strip: a genre or a source name
+that says "webtoon", "manhwa" or "manhua" opened the continuous viewer, everything else opened the
+pager. Tags are the source's opinion of a series and they are frequently missing or wrong — issue
+#168 is exactly a strip that no tag mentions, and it opened in the pager, where a page four
+thousand pixels tall is an unreadable sliver.
+
+The page settles it instead. `AutoWebtoonPolicy` (Android-free; `AutoWebtoonPolicyHarness` and
+`AutoWebtoonPolicyTest` pin it) calls a page a strip when it is at least 2.5 times taller than it
+is wide. `PageSizeReader` measures a page from its header through `ca.mpreg:imagedecoder` — the
+app's only decoder, and the only one that reads JXL, JP2, AVIF and HEIF — with the stream capped
+and reported as empty, so a header read costs a read and never a picture.
+`ReaderViewModel.detectLongStrip` measures the page the reader is about to show (the resumed page,
+not a first page nobody asked for), once the page is ready, and `State.autoWebtoonDetected` carries
+the verdict; `ReaderActivity` rebuilds the viewer once, when it flips.
+
+`ReaderViewModel.getMangaReadingMode()` is where the order lives, and it is the order the switch
+respects: a reading mode on the manga itself wins, then a measured page, then a tag, then a
+category's reading mode, then the global default. The translation overlay still wins over any
+continuous choice — MTL is paged-only (`ReaderTranslationPolicy`) — so a manga with the overlay on
+keeps the pager whatever its pages look like.
+
+## Navigation overlay (KMK)
+
+`ReaderNavigationOverlayView` delegates visibility to the Android-free `NavigationOverlayPolicy`:
+`showOnStart=false` hides a visible overlay and keeps it hidden on later navigator updates; disabled
+navigation hides it too. WebGPU consumes its one-time tutorial force on the first request, so that
+force cannot override the persistent switch on a later update. `NavigationOverlayHarness` and
+`NavigationOverlayPolicyTest` pin the regression where a later `setNavigation(false)` showed the
+overlay again.
 
 ## Zoom gating — which setting owns which gesture
 
@@ -709,6 +824,11 @@ spellings are read out of the OPF is in `core/archive/AGENTS.md`.
 
 `ChapterCompleteSoundPlayer.kt` + `ChapterCompleteSoundPackManager.kt` (chapter-finish audio),
 `WebhookReadingTimeTracker.kt` (reading-time webhook events). New KMK strings → `KMR` + `i18n-kmk/`.
+
+**MTL is paged-only.** `ReaderTranslationPolicy` is the single mode gate: legacy Webtoon holders and
+WebGPU's `scheduleTranslation` skip continuous readers, the overlay hides, and automatic reader-type
+selection does not choose a continuous candidate for an MTL-enabled entry. Upscaling is independent
+and must keep working in continuous mode. An explicitly stored per-manga reading mode is not rewritten.
 
 ## Conventions
 

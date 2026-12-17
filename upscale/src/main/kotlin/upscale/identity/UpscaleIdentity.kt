@@ -7,15 +7,16 @@ import java.security.MessageDigest
  * (two call sites deriving different identities for the same configuration) is designed out by
  * making the key a spine value, exactly as the MTL spine did for its cache.
  *
- * **The algorithm is byte-compatible with the old `UpscaleCacheManager.cacheKeyDetailed` v3
- * scheme on purpose**: content spread-sampling, size, factor, model, preset and
- * backend:format:artifact-hashes normalize identically, so every entry written by the previous
- * stack still hits after the cutover. Changing anything here orphans the whole 200 MB cache —
- * if you must, bump [KEY_VERSION] and say why.
+ * Content spread-sampling, size, factor, model, preset and backend:format:artifact-hashes are
+ * normalized exactly as the old `UpscaleCacheManager.cacheKeyDetailed` v3 scheme. v5 deliberately
+ * orphans v4 entries: v4 did not include channel order, so it kept serving waifu2x and Real-CUGAN
+ * pages whose red and blue channels had been swapped by an RGB-in/BGR-out configuration. (v4 had
+ * already orphaned v3 for the same class of bug on Real-ESRGAN.) Changing anything here orphans the
+ * whole 200 MB cache — if you must, bump [KEY_VERSION] and say why.
  */
 object UpscaleIdentity {
 
-    const val KEY_VERSION = "upscale-cache-v3"
+    const val KEY_VERSION = "upscale-cache-v5"
     private const val FULL_HASH_MAX_BYTES = 256 * 1024
 
     /** Key for the simple resample path. Matches the old simple-mode composition. */

@@ -31,11 +31,13 @@ import eu.kanade.tachiyomi.source.text.TextPage
 import eu.kanade.tachiyomi.source.text.TextResourceSource
 import eu.kanade.tachiyomi.ui.reader.ReaderActivity
 import eu.kanade.tachiyomi.ui.reader.loader.TextPageLoader
+import eu.kanade.tachiyomi.ui.reader.model.ReaderChapter
 import eu.kanade.tachiyomi.ui.reader.model.ReaderPage
 import eu.kanade.tachiyomi.ui.reader.model.ViewerChapters
 import eu.kanade.tachiyomi.ui.reader.setting.NovelTypographyPreferences
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderPreferences
 import eu.kanade.tachiyomi.ui.reader.setting.ReadingMode
+import eu.kanade.tachiyomi.ui.reader.shouldPersistReadingPosition
 import eu.kanade.tachiyomi.ui.reader.viewer.Viewer
 import eu.kanade.tachiyomi.ui.reader.viewer.ViewerProvider
 import eu.kanade.tachiyomi.util.system.readerBackgroundColor
@@ -46,6 +48,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.isActive
@@ -121,6 +124,12 @@ internal class NovelWebViewer(
 
     override val isVertical: Boolean get() = true
 
+    /**
+     * The loader this viewer was built for. It is bound to one chapter's archive, so the reader
+     * rebuilds the viewer when a switch lands on another chapter's loader.
+     */
+    val chapterLoader: TextPageLoader? get() = loader
+
     override val currentReaderPage: ReaderPage? get() = currentPage
 
     private var chapters: ViewerChapters? = null
@@ -147,6 +156,9 @@ internal class NovelWebViewer(
 
     /** The in-flight document read, cancelled by the next [showDocument]. */
     private var documentLoadJob: Job? = null
+
+    /** Renders a chapter whose pages were still loading when it was switched to. */
+    private var pendingChapterJob: Job? = null
 
     /**
      * Character length of each document, for [NovelProgress.chapterPercent] and for turning a scroll
@@ -311,9 +323,17 @@ internal class NovelWebViewer(
     private var windowJob: Job? = null
 
     /**
-     * When the scroll position was last probed, so a fling does not run one per frame.
+     * Paces the continuous probe: one in flight, and no more than one per interval, so a fling
+     * cannot queue layout-forcing round trips behind a slow answer.
      */
-    private var lastProbeAt = 0L
+    private val probePacer = NovelContinuous.ProbePacer(PROBE_INTERVAL_MS)
+
+    /**
+     * Head styles already applied in this continuous window. The same publisher sheet rides
+     * every spine item; re-applying it per appended segment restyles the whole window for no
+     * visible change.
+     */
+    private val windowStyles = mutableSetOf<String>()
 
     /**
      * Where the reader is inside the section under the viewport, 0..1 — the value the bottom
@@ -337,11 +357,12 @@ internal class NovelWebViewer(
      * page fraction, which reaches the last virtual page at the section's bottom.
      */
     val chapterPage: NovelChapterPage?
-        get() = if (isPagedMode) {
-            pagedPageCount?.let { NovelChapterPage.fromFraction(scrollFraction, it) }
-        } else {
-            continuousChapterPage
-        }
+        get() = NovelPageGeometry.pageCountOf(
+            isPagedMode = isPagedMode,
+            pagedScreens = pagedPageCount,
+            scrollFraction = scrollFraction,
+            continuousProbe = continuousChapterPage,
+        )
 
     /**
      * Whole-EPUB progress for the read-only top indicator, or null before an EPUB document is ready.
@@ -459,6 +480,7 @@ internal class NovelWebViewer(
             NovelInline.inline(
                 NovelContinuous.bodyFragment(
                     NovelMarkup.of(textPage.text, textPage.kind == TextPage.Kind.PLAIN, settings),
+                    windowStyles,
                 ),
                 baseUrlFor(textPage),
                 inlineFetcher,
@@ -565,6 +587,18 @@ internal class NovelWebViewer(
     // KMK -->
     /** Cancelled in [destroy]: the rebuild subscription (publisher-CSS strip, plain-text cleanup). */
     private var rebuildJob: Job? = null
+
+    /**
+     * Cancelled in [destroy]: the Page count field's own subscription.
+     *
+     * Turning the field on in the Reading appearance tab is the moment the reader asks the book
+     * for its page count, and the viewer had no way to hear it: nothing ever re-published the
+     * geometry it was already holding, so the line stayed blank until the reader happened to
+     * scroll, resize, reflow or turn. Only an absent→present transition obliges a republish;
+     * switching it off asks for no new measurement, and any other field changing asks for none
+     * either.
+     */
+    private var pageCountJob: Job? = null
 
     // The paged timed page-turn (Moon+'s auto page-turn in a paged document): host-side, because
     // a turn is a host decision — the page-side engines cannot reflow a column box.
@@ -827,9 +861,16 @@ internal class NovelWebViewer(
             hardenSettings()
         }
         webViewClient = ArchiveWebViewClient()
-        setOnTouchListener { _, event ->
-            gestureDetector.onTouchEvent(event)
-            false
+        setOnTouchListener { view, event ->
+            // KMK --> Keep the detector's full event stream *and* the view's native handling.
+            // Returning false relied on the WebView independently claiming ACTION_DOWN; returning
+            // true without forwarding would suppress scrolling. NovelTouchDispatch does both.
+            NovelTouchDispatch.dispatch(
+                event = event,
+                gestureDetectorOnTouchEvent = gestureDetector::onTouchEvent,
+                viewOnTouchEvent = view::onTouchEvent,
+            )
+            // KMK <--
         }
         // Every scroll of the document — finger, fling, seek or an append's compensation — is the
         // moment to ask where the reader now is: the probe updates the page counter, the saved
@@ -1189,21 +1230,39 @@ internal class NovelWebViewer(
             useCharacterWeightedProgress = NovelProgress.hasCompleteCharacterWeights(lengths)
         }
 
-        val pages = chapters.currChapter.pages ?: return
-        if (pages.isEmpty()) return
+        val pages = chapters.currChapter.pages
+        if (pages.isNullOrEmpty()) {
+            // A switch can land before the chapter's pages are read. Render when they arrive:
+            // nothing else republishes the chapters, so returning here left the previous
+            // chapter's document on screen.
+            pendingChapterJob?.cancel()
+            pendingChapterJob = activity.lifecycleScope.launch {
+                chapters.currChapter.stateFlow.first { it is ReaderChapter.State.Loaded }
+                if (this@NovelWebViewer.chapters !== chapters) return@launch
+                val loaded = chapters.currChapter.pages
+                if (!loaded.isNullOrEmpty()) showDocument(loaded[targetFor(loaded, chapters)])
+            }
+            return
+        }
+        showDocument(pages[targetFor(pages, chapters)])
+    }
 
-        // Prefer the stored document over the chapter's resume index: this viewer can restore the
-        // position *within* a document, which is strictly better information than "page 3 of 12".
-        // Both are coerced, because a chapter can have grown shorter since it was saved — a deleted
-        // file, a re-import — and resolved by URL when the stored entry carries one, because the
-        // list may have been renumbered since (a cover page toggled on shifts every document).
+    /**
+     * Document to open for a freshly switched chapter: its stored position, else the resume index.
+     *
+     * The stored document is preferred because this viewer can restore the position *within* a
+     * document, which is strictly better information than "page 3 of 12". Both are coerced,
+     * because a chapter can have grown shorter since it was saved - a deleted file, a re-import -
+     * and resolved by URL when the stored entry carries one, because the list may have been
+     * renumbered since (a cover page toggled on shifts every document).
+     */
+    private fun targetFor(pages: List<ReaderPage>, chapters: ViewerChapters): Int {
         val stored = novelPrefs.position(chapters.currChapter.chapter.url)
-        val target = if (stored != null) {
+        return if (stored != null) {
             resolveStoredDocument(pages, stored)
         } else {
             chapters.currChapter.requestedPage.coerceIn(0, pages.lastIndex)
         }
-        showDocument(pages[target])
     }
 
     override fun moveToPage(page: ReaderPage) {
@@ -1221,6 +1280,8 @@ internal class NovelWebViewer(
         // KMK -->
         tocLabelsJob?.cancel()
         tocLabelsJob = null
+        pendingChapterJob?.cancel()
+        pendingChapterJob = null
         pageModeJob?.cancel()
         pageModeJob = null
         rebuildJob?.cancel()
@@ -1229,6 +1290,8 @@ internal class NovelWebViewer(
         autoScrollJob = null
         pagedAutoTurnJob?.cancel()
         pagedAutoTurnJob = null
+        pageCountJob?.cancel()
+        pageCountJob = null
         ttsRateJob?.cancel()
         ttsRateJob = null
         // Read-aloud holds the audio focus through the engine; release it with the viewer.
@@ -1333,7 +1396,7 @@ internal class NovelWebViewer(
         } else {
             // Typography reflow does not resize the viewport, so the page-side resize listener
             // cannot see it. Re-measure after the stylesheet swap just as after a scroll.
-            lastProbeAt = 0
+            probePacer.reset()
             scheduleContinuousProbe()
         }
         webView.invalidate()
@@ -1439,6 +1502,11 @@ internal class NovelWebViewer(
         scrollFraction = 0f
         continuousChapterPage = null
         pagedPageCount = null
+        // A scroll/probe on the document just replaced must not throttle the new document's first
+        // page-geometry read; its settled report and `scheduleContinuousProbe` share this gate.
+        probePacer.reset()
+        // A fresh window starts with no applied fragment styles.
+        windowStyles.clear()
         stuckForward = 0
         stuckBackward = 0
         lastObservedScrollY = 0
@@ -1749,26 +1817,39 @@ internal class NovelWebViewer(
         webView.evaluateJavascript(
             NovelPageLayout.turnScript(if (volumeForward) 1 else -1),
         ) { raw ->
-            val turn = NovelPageLayout.parseTurn(raw)
             // KMK --> paged-debug: what the bridge answered to a turn. A null means the bridge is
             // absent from the page; a !moved means the document believes it is at its edge.
             xLogI("paged: turn(${if (volumeForward) 1 else -1}) reply = ${raw?.take(120)}")
             // KMK <--
-            if (turn == null || !turn.moved) {
-                snapshot?.recycle()
-                if (turn != null && !turn.moved) {
+            when (val verdict = NovelTurnPolicy.pagedTurnVerdict(raw)) {
+                NovelTurnPolicy.Verdict.Reboot -> {
+                    // The bridge could not answer, which happens when it measured before the view
+                    // had a size. Re-run its idempotent setup: it re-measures, publishes the new
+                    // total and becomes ready, so the *next* tap turns. Doing nothing here was
+                    // what left a book whose every tap silently did nothing.
+                    xLogI("paged: turn answered nothing; re-running bridge setup to recover")
+                    snapshot?.recycle()
+                    val request = documentRequest
+                    webView.evaluateJavascript(NovelPageLayout.setupScript(pageMode.columns)) { layoutRaw ->
+                        if (request == documentRequest) onPagedSetup(NovelPageLayout.parseLayout(layoutRaw))
+                    }
+                }
+                NovelTurnPolicy.Verdict.Document -> {
+                    snapshot?.recycle()
                     if (volumeForward) advanceDocument() else retreatDocument()
                 }
-                return@evaluateJavascript
-            }
-            // KMK -->
-            snapshot?.let { runPageTurn(it, animation, volumeForward) }
-            // KMK <--
-            onPagedPosition(turn)
-            // Warm the next document's markup as the last page nears, so the document turn
-            // lands on a document that is already read. One ahead, cancelled by the next.
-            if (volumeForward && turn.screen >= turn.screens - 2) {
-                readAhead(neighbour(1))
+                is NovelTurnPolicy.Verdict.Page -> {
+                    val turn = verdict.turn
+                    // KMK -->
+                    snapshot?.let { runPageTurn(it, animation, volumeForward) }
+                    // KMK <--
+                    onPagedPosition(turn)
+                    // Warm the next document's markup as the last page nears, so the document turn
+                    // lands on a document that is already read. One ahead, cancelled by the next.
+                    if (volumeForward && turn.screen >= turn.screens - 2) {
+                        readAhead(neighbour(1))
+                    }
+                }
             }
         }
     }
@@ -1930,14 +2011,14 @@ internal class NovelWebViewer(
     private fun scheduleContinuousProbe() {
         if (isPagedMode) return
         if (fractionDragActive) return
-        val now = System.currentTimeMillis()
-        if (now - lastProbeAt < PROBE_INTERVAL_MS) return
-        lastProbeAt = now
+        if (!probePacer.request(System.currentTimeMillis())) return
         webView.evaluateJavascript(NovelContinuous.PROBE) { raw -> onProbe(raw) }
     }
 
     /** The probe's answer, once parsed. Drives everything that follows the reader as they read. */
     private fun onProbe(raw: String?) {
+        // Released first: an unparseable answer must not block every later probe.
+        probePacer.answered()
         val probe = parseProbe(raw) ?: return
 
         if (!fractionDragActive) {
@@ -2002,19 +2083,23 @@ internal class NovelWebViewer(
                 fragmentInline(page)
             }
             // KMK <--
-            webView.evaluateJavascript(
-                NovelContinuous.appendScript(fragment, position, textPage.url, epoch),
-            ) { answer ->
-                // The script answers "false" when it ran against a document that was replaced
-                // underneath it; only a fresh answer may move the window bookkeeping.
-                if (NovelContinuous.isStale(answer)) return@evaluateJavascript
-                windowLast = position
-                trimToWindow()
-                // KMK --> One section further is already being asked for by the probe's
-                // near-bottom pass; warm the one *after* it, so a fast fling through a short
-                // section still arrives pre-read.
-                readAhead(chapters?.currChapter?.pages?.getOrNull(position + 1))
-                // KMK <--
+            runNovelGrowthScript { onComplete ->
+                webView.evaluateJavascript(
+                    NovelContinuous.appendScript(fragment, position, textPage.url, epoch),
+                ) { answer ->
+                    // The script answers "false" when it ran against a document that was replaced
+                    // underneath it; only a fresh answer may move the window bookkeeping.
+                    if (!NovelContinuous.isStale(answer)) {
+                        windowLast = position
+                        trimToWindow()
+                        // KMK --> One section further is already being asked for by the probe's
+                        // near-bottom pass; warm the one *after* it, so a fast fling through a short
+                        // section still arrives pre-read.
+                        readAhead(chapters?.currChapter?.pages?.getOrNull(position + 1))
+                        // KMK <--
+                    }
+                    onComplete()
+                }
             }
         }
     }
@@ -2045,12 +2130,16 @@ internal class NovelWebViewer(
                 fragmentInline(page)
             }
             // KMK <--
-            webView.evaluateJavascript(
-                NovelContinuous.prependScript(fragment, position, textPage.url, epoch),
-            ) { answer ->
-                if (NovelContinuous.isStale(answer)) return@evaluateJavascript
-                windowFirst = position
-                trimToWindow()
+            runNovelGrowthScript { onComplete ->
+                webView.evaluateJavascript(
+                    NovelContinuous.prependScript(fragment, position, textPage.url, epoch),
+                ) { answer ->
+                    if (!NovelContinuous.isStale(answer)) {
+                        windowFirst = position
+                        trimToWindow()
+                    }
+                    onComplete()
+                }
             }
         }
     }
@@ -2153,7 +2242,7 @@ internal class NovelWebViewer(
         } else {
             // A seek's scroll events were muted while the thumb was moving. Probe once now so the
             // continuous page count and navigator both settle on the document's final position.
-            lastProbeAt = 0
+            probePacer.reset()
             scheduleContinuousProbe()
         }
         // KMK <--
@@ -2179,6 +2268,9 @@ internal class NovelWebViewer(
         val lengths = documentLengths()
         val length = lengths.getOrNull(page.index) ?: return
         if (!fractionDragActive) updateBookProgress(page, fraction, lengths)
+        // This preference store is independent of ReaderViewModel's database guard. Preserve the
+        // pre-incognito document/character anchor instead of restoring the private session later.
+        if (!shouldPersistReadingPosition(activity.viewModel.incognitoMode)) return
         if (abs(fraction - lastSavedFraction) < SAVE_THRESHOLD) return
         lastSavedFraction = fraction
         novelPrefs.setPosition(
@@ -2667,7 +2759,59 @@ internal class NovelWebViewer(
             }
         }
         // KMK <--
+        // KMK --> The status line's page count is the one field the host has to *measure* rather
+        // than read, and the reader switches it on from the Reading appearance tab at any point
+        // in a section — including long after that section laid out and published its geometry.
+        // Nothing used to hear that change: the viewer held the measured total from load, nothing
+        // ever re-asked for it, and enabling the chip showed nothing at all until the reader
+        // happened to scroll, resize, reflow or turn. Only an absent→present transition obliges a
+        // republish; `drop(1)` because the first document's own settled report already answered.
+        pageCountJob = activity.lifecycleScope.launch {
+            var previous = novelPrefs.statusFields
+            novelPrefs.statusFieldsPref.changes().drop(1).collect {
+                val fields = novelPrefs.statusFields
+                if (NovelPageGeometry.republishOnFieldChange(previous, fields)) {
+                    republishChapterPage()
+                }
+                previous = fields
+            }
+        }
         // KMK <--
+    }
+
+    /**
+     * Asks the document on screen to answer its page geometry now, rather than waiting for the
+     * next scroll, reflow or turn to publish it.
+     *
+     * Two shapes, because the two layouts measure in different documents: a continuous section is
+     * re-asked through a one-shot publish (the settled reporter already ran and answers nothing to
+     * a second evaluation), and a paged one through the bridge's own idempotent setup, which
+     * re-measures and publishes from inside `measure()`. Both are epoch-guarded on the document
+     * side, so a reply belonging to a document the reader has already left is dropped.
+     */
+    private fun republishChapterPage() {
+        // Stamped against the request that built the document on screen: a turn that lands while
+        // this round trip is in flight must not publish a page total for the section the reader
+        // just left. `KmkChapterPage` re-checks the epoch on the document side as well.
+        val request = documentRequest
+        when (NovelPageGeometry.republishFor(isPagedMode)) {
+            NovelPageGeometry.Republish.PUBLISH -> {
+                // The reply is only a log line: the published value arrives through the receiver.
+                webView.evaluateJavascript(NovelContinuous.PUBLISH_CHAPTER_PAGE) { raw ->
+                    if (request == documentRequest && raw?.trim() == "0") {
+                        // Nothing has laid out yet. A section that has not measured is not a
+                        // section with no pages, so nothing is published and the field stays
+                        // omitted rather than showing a total nobody can see.
+                        xLogI("page count republish found no laid-out section")
+                    }
+                }
+            }
+            NovelPageGeometry.Republish.PAGED_SETUP -> {
+                webView.evaluateJavascript(NovelPageLayout.setupScript(pageMode.columns)) { raw ->
+                    if (request == documentRequest) onPagedSetup(NovelPageLayout.parseLayout(raw))
+                }
+            }
+        }
     }
 
     /**

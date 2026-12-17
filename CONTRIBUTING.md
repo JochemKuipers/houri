@@ -1,15 +1,15 @@
-Looking to report an issue/bug or make a feature request? Please refer to the [README file](https://github.com/PineappleTwilight/komikku-pineapple#issues-feature-requests-and-contributing).
+Looking to report an issue/bug or make a feature request? Please refer to the [README file](https://github.com/PineappleTwilight/hyoukan#issues-feature-requests-and-contributing).
 
 ---
 
-Thanks for your interest in contributing to Komikku!
+Thanks for your interest in contributing to Hyoukan!
 
 
 # Code contributions
 
 Pull requests are welcome!
 
-If you're interested in taking on [an open issue](https://github.com/PineappleTwilight/komikku-pineapple/issues), please comment on it so others are aware.
+If you're interested in taking on [an open issue](https://github.com/PineappleTwilight/hyoukan/issues), please comment on it so others are aware.
 You do not need to ask for permission nor an assignment.
 
 ## Prerequisites
@@ -35,19 +35,19 @@ Translations are done externally via [Weblate](https://hosted.weblate.org/engage
 
 # Forks
 
-Forks are allowed so long as they abide by [the project's LICENSE](https://github.com/PineappleTwilight/komikku-pineapple/blob/master/LICENSE).
+Forks are allowed so long as they abide by [the project's LICENSE](https://github.com/PineappleTwilight/hyoukan/blob/master/LICENSE).
 
 When creating a fork, remember to:
 
 - To avoid confusion with the main app:
     - Change the app name
     - Change the app icon
-    - Change or disable the [app update checker](https://github.com/PineappleTwilight/komikku-pineapple/blob/master/app/src/main/java/eu/kanade/tachiyomi/data/updater/AppUpdateChecker.kt)
+    - Change or disable the [app update checker](https://github.com/PineappleTwilight/hyoukan/blob/master/app/src/main/java/eu/kanade/tachiyomi/data/updater/AppUpdateChecker.kt)
 - To avoid installation conflicts:
-    - Change the `applicationId` in [`build.gradle.kts`](https://github.com/PineappleTwilight/komikku-pineapple/blob/master/app/build.gradle.kts)
+    - Change the `applicationId` in [`build.gradle.kts`](https://github.com/PineappleTwilight/hyoukan/blob/master/app/build.gradle.kts)
 - To avoid having your data polluting the main app's analytics and crash report services:
-    - If you want to use Firebase analytics, replace [`google-services.json`](https://github.com/PineappleTwilight/komikku-pineapple/blob/master/app/src/standard/google-services.json) with your own
-    - If you want to use ACRA crash reporting, replace the `ACRA_URI` endpoint in [`build.gradle.kts`](https://github.com/PineappleTwilight/komikku-pineapple/blob/master/app/build.gradle.kts) with your own
+    - If you want to use Firebase analytics, replace [`google-services.json`](https://github.com/PineappleTwilight/hyoukan/blob/master/app/src/standard/google-services.json) with your own
+    - If you want to use ACRA crash reporting, replace the `ACRA_URI` endpoint in [`build.gradle.kts`](https://github.com/PineappleTwilight/hyoukan/blob/master/app/build.gradle.kts) with your own
 
 
 ### Supporting Cloud Sync - Google Drive Implementation
@@ -61,7 +61,7 @@ When creating a fork, remember to:
 8. Click publish
 9. Go to API & Services -> Credentials
 10. Click Create credentials -> Oauth client ID
-11. Select Android, give it a name, and set `eu.kanade.google.oauth` as the package name
+11. Select Android, give it a name, and set the package name your build uses (`app.houri`); any name works, the build reads the redirect out of the downloaded json
 12. To get the SHA-1 key, run `keytool -printcert -jarfile app-standard-universal-release.apk` on your apk, and copy the listed SHA-1
 13. Expand advanced settings, and enable Custom URL scheme
-14. After that just download the json, name it to `client_secrets.json` and put it in `app/src/main/assets/`
+14. After that just download the json, name it to `client_secrets.json` and put it in `app/src/main/assets/` - the build reads the redirect it registered from that file, so the app asks Google for exactly the one it accepts

@@ -49,12 +49,15 @@ import eu.kanade.tachiyomi.ui.reader.chapter.ReaderChapterItem
 import eu.kanade.tachiyomi.ui.reader.loader.ChapterLoader
 import eu.kanade.tachiyomi.ui.reader.loader.DownloadPageLoader
 import eu.kanade.tachiyomi.ui.reader.model.InsertPage
+import eu.kanade.tachiyomi.ui.reader.model.PageBookmarkSelection
+import eu.kanade.tachiyomi.ui.reader.model.PageSizeReader
 import eu.kanade.tachiyomi.ui.reader.model.ReaderChapter
 import eu.kanade.tachiyomi.ui.reader.model.ReaderPage
 import eu.kanade.tachiyomi.ui.reader.model.ViewerChapters
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderOrientation
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderPreferences
 import eu.kanade.tachiyomi.ui.reader.setting.ReadingMode
+import eu.kanade.tachiyomi.ui.reader.viewer.AutoWebtoonPolicy
 import eu.kanade.tachiyomi.ui.reader.viewer.Viewer
 import eu.kanade.tachiyomi.ui.reader.viewer.novel.NovelHighlights
 import eu.kanade.tachiyomi.util.chapter.filterDownloaded
@@ -66,6 +69,7 @@ import exh.source.isMergedSourceId
 import exh.util.defaultReaderType
 import exh.util.mangaType
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -81,6 +85,7 @@ import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import logcat.LogPriority
+import mihon.app.di.globalAppGraph
 import tachiyomi.core.common.preference.toggle
 import tachiyomi.core.common.storage.UniFileTempFileManager
 import tachiyomi.core.common.util.lang.launchIO
@@ -105,11 +110,24 @@ import tachiyomi.domain.manga.interactor.GetManga
 import tachiyomi.domain.manga.interactor.GetMergedMangaById
 import tachiyomi.domain.manga.interactor.GetMergedReferencesById
 import tachiyomi.domain.manga.model.Manga
+import tachiyomi.domain.pagebookmark.model.PageBookmark
+import tachiyomi.domain.pagebookmark.repository.PageBookmarkRepository
 import tachiyomi.domain.source.service.SourceManager
 import tachiyomi.source.local.image.LocalCoverManager
 import tachiyomi.source.local.isLocal
 import java.time.Instant
 import java.util.Date
+
+// KMK -->
+@Immutable
+data class PageBookmarkListItem(
+    val mangaId: Long,
+    val chapterId: Long,
+    val pageIndex: Int,
+    val chapterName: String,
+    val sourceOrder: Long,
+)
+// KMK <--
 
 /**
  * Presenter used by the activity to perform background operations.
@@ -134,6 +152,7 @@ class ReaderViewModel(
     private val upsertHistory: UpsertHistory,
     private val updateChapter: UpdateChapter,
     // KMK -->
+    private val pageBookmarkRepository: PageBookmarkRepository,
     private val completeRereadIfNeeded: CompleteRereadIfNeeded,
     // KMK <--
     private val setMangaViewerFlags: SetMangaViewerFlags,
@@ -275,6 +294,16 @@ class ReaderViewModel(
      * The chapter loader for the loaded manga. It'll be null until [manga] is set.
      */
     private var loader: ChapterLoader? = null
+
+    // KMK -->
+    /**
+     * The measurement of the current chapter's page, when one is running.
+     *
+     * Only one measurement is alive at a time: a new chapter cancels the old one, because a
+     * verdict about a chapter the reader has already left is of no use to anyone.
+     */
+    private var pageMeasurementJob: Job? = null
+    // KMK <--
 
     /**
      * The time the chapter was started reading
@@ -705,6 +734,11 @@ class ReaderViewModel(
     ): ViewerChapters {
         loader.loadChapter(chapter /* SY --> */, page/* SY <-- */)
 
+        // KMK -->
+        // The tags do not say whether a series is a strip; the page does (issue #168).
+        detectLongStrip(chapter)
+        // KMK <--
+
         val chapterPos = chapterList.indexOf(chapter)
         val newChapters = ViewerChapters(
             chapter,
@@ -806,7 +840,7 @@ class ReaderViewModel(
     /**
      * Called when the user is going to load the prev/next chapter through the toolbar buttons.
      */
-    private suspend fun loadAdjacent(chapter: ReaderChapter) {
+    private suspend fun loadAdjacent(chapter: ReaderChapter, page: Int? = null) {
         val loader = loader ?: return
 
         logcat { "Loading adjacent ${chapter.chapter.url}" }
@@ -814,7 +848,7 @@ class ReaderViewModel(
         mutableState.update { it.copy(isLoadingAdjacentChapter = true) }
         try {
             withIOContext {
-                loadChapter(loader, chapter)
+                loadChapter(loader, chapter, page)
             }
         } catch (e: Throwable) {
             if (e is CancellationException) {
@@ -1421,6 +1455,109 @@ class ReaderViewModel(
         }
     }
 
+    // KMK -->
+    /** Bookmarks one source page independently of [toggleChapterBookmark] and read progress. */
+    fun togglePageBookmark(page: ReaderPage) {
+        val bookmark = readerPageBookmark(page) ?: return
+        viewModelScope.launchNonCancellable {
+            val remove = pageBookmarkRepository.isBookmarked(bookmark.mangaId, bookmark.chapterId, bookmark.pageIndex)
+            if (remove) {
+                pageBookmarkRepository.delete(bookmark.mangaId, bookmark.chapterId, bookmark.pageIndex)
+            } else {
+                pageBookmarkRepository.insert(bookmark)
+                bookmarkChapterForPage(bookmark.chapterId)
+            }
+            mutableState.update { state ->
+                val dialog = state.dialog
+                if (dialog is Dialog.PageActions && readerPageBookmark(dialog.page) == bookmark) {
+                    state.copy(dialog = dialog.copy(pageBookmarked = !remove))
+                } else {
+                    state
+                }
+            }
+        }
+    }
+
+    /**
+     * A bookmarked page makes its chapter bookmarked too. Only ever adds: removing a page
+     * bookmark must not clear a chapter bookmark the reader set on purpose.
+     */
+    private suspend fun bookmarkChapterForPage(chapterId: Long) {
+        val chapter = chapterList.firstOrNull { it.chapter.id == chapterId }?.chapter
+            ?: getCurrentChapter()?.chapter?.takeIf { it.id == chapterId }
+            ?: return
+        if (!PageBookmarkSelection.chapterBookmarkAfterPageToggle(chapter.bookmark, pageBookmarkAdded = true)) return
+        chapter.bookmark = true
+        updateChapter.await(ChapterUpdate(id = chapterId, bookmark = true))
+    }
+
+    fun openPageBookmarks() {
+        viewModelScope.launch {
+            mutableState.update { it.copy(dialog = Dialog.PageBookmarks(listPageBookmarks())) }
+        }
+    }
+
+    fun deletePageBookmark(bookmark: PageBookmarkListItem) {
+        viewModelScope.launch {
+            pageBookmarkRepository.delete(bookmark.mangaId, bookmark.chapterId, bookmark.pageIndex)
+            refreshPageBookmarksDialog()
+        }
+    }
+
+    suspend fun openPageBookmark(bookmark: PageBookmarkListItem): Boolean {
+        if (manga?.id != bookmark.mangaId) return false
+        if (getCurrentChapter()?.chapter?.id == bookmark.chapterId) return true
+        val chapter = chapterList.firstOrNull { it.chapter.id == bookmark.chapterId } ?: return false
+        loadAdjacent(chapter, bookmark.pageIndex)
+        return true
+    }
+
+    private suspend fun listPageBookmarks(): List<PageBookmarkListItem> {
+        val mangaId = manga?.id ?: return emptyList()
+        val chaptersById = getChaptersByMangaId.await(mangaId).associateBy { it.id }
+        val bookmarks = pageBookmarkRepository.getBookmarksByMangaId(mangaId)
+        return bookmarks.mapNotNull { bookmark ->
+            val chapter = chaptersById[bookmark.chapterId] ?: return@mapNotNull null
+            PageBookmarkListItem(
+                mangaId = bookmark.mangaId,
+                chapterId = bookmark.chapterId,
+                pageIndex = bookmark.pageIndex,
+                chapterName = chapter.name,
+                sourceOrder = chapter.sourceOrder,
+            )
+        }.sortedWith(compareBy<PageBookmarkListItem> { it.sourceOrder }.thenBy { it.pageIndex })
+    }
+
+    private suspend fun refreshPageBookmarksDialog() {
+        val bookmarks = listPageBookmarks()
+        mutableState.update { state ->
+            if (state.dialog is Dialog.PageBookmarks) {
+                state.copy(dialog = Dialog.PageBookmarks(bookmarks))
+            } else {
+                state
+            }
+        }
+    }
+
+    private suspend fun isReaderPageBookmarked(page: ReaderPage): Boolean {
+        val bookmark = readerPageBookmark(page) ?: return false
+        return pageBookmarkRepository.isBookmarked(bookmark.mangaId, bookmark.chapterId, bookmark.pageIndex)
+    }
+
+    private fun readerPageBookmark(page: ReaderPage): PageBookmark? {
+        val sourcePage = PageBookmarkSelection.sourcePage(page)
+        val chapter = sourcePage.chapter
+        val mangaId = chapter.chapter.manga_id ?: return null
+        val chapterId = chapter.chapter.id ?: return null
+        if (mangaId <= 0L || chapterId <= 0L || sourcePage.index < 0) return null
+        return PageBookmark(
+            mangaId = mangaId,
+            chapterId = chapterId,
+            pageIndex = sourcePage.index,
+        )
+    }
+    // KMK <--
+
     /**
      * Bookmarks the currently active chapter.
      */
@@ -1476,9 +1613,24 @@ class ReaderViewModel(
         // SY -->
         return when {
             resolveDefault && readingMode == ReadingMode.DEFAULT && readerPreferences.useAutoWebtoon().get() -> {
-                manga.defaultReaderType(manga.mangaType(sourceName = sourceManager.get(manga.source)?.name))
-                    ?: categoryReadingMode()
-                    ?: default
+                val mtlEnabled = globalAppGraph.mtlController.isEnabledForManga(manga.id)
+                // KMK -->
+                // The candidates are ordered by how well they know the series: a measured page
+                // knows more than a tag, and a tag knows more than a shelf's opinion. The policy
+                // holds that order - issue #168 is exactly a strip that no tag mentions, and it
+                // opened in the paged reader, where a page four thousand pixels tall is an
+                // unreadable sliver.
+                AutoWebtoonPolicy.resolveMode(
+                    measuredStrip = state.value.autoWebtoonDetected,
+                    taggedMode = manga.defaultReaderType(
+                        manga.mangaType(sourceName = sourceManager.get(manga.source)?.name),
+                    ),
+                    webtoonMode = ReadingMode.WEBTOON.flagValue,
+                    continuousModes = CONTINUOUS_MODES,
+                    mtlEnabled = mtlEnabled,
+                    fallback = categoryReadingMode() ?: default,
+                )
+                // KMK <--
             }
             resolveDefault && readingMode == ReadingMode.DEFAULT -> categoryReadingMode() ?: default
             else -> manga.readingMode.toInt()
@@ -1503,6 +1655,48 @@ class ReaderViewModel(
         val flag = stored.toIntOrNull() ?: return null
         val mode = ReadingMode.fromPreference(flag)
         return if (mode == ReadingMode.DEFAULT) null else mode.flagValue
+    }
+
+    /**
+     * Watches the chapter's page and notes whether the manga is a long strip.
+     *
+     * The reader used to choose between the paged and the continuous viewer from the entry's tags
+     * alone, which misses every strip that is not tagged as one - issue #168 is exactly that, and
+     * such a series opened in the paged reader, where a page four thousand pixels tall is an
+     * unreadable sliver. The page settles it: a strip is a page that is far taller than it is
+     * wide.
+     *
+     * Measured after the page is ready - the bytes are local by then - and on the page the reader
+     * is about to show, so a chapter resumed in the middle is measured on the page it opens at
+     * rather than on a first page nobody asked for. The verdict is a fact about the manga, so it
+     * is remembered for the session and never taken back.
+     */
+    private fun detectLongStrip(chapter: ReaderChapter) {
+        // The automatic switch is the user's choice to make; without it there is nothing to
+        // measure for.
+        if (!readerPreferences.useAutoWebtoon().get()) return
+        // A manga with a reading mode of its own never moves, so there is nothing to measure.
+        val manga = manga ?: return
+        if (ReadingMode.fromPreference(manga.readingMode.toInt()) != ReadingMode.DEFAULT) return
+        val pages = chapter.pages ?: return
+        // A text chapter has no image to measure.
+        if (pages.any { it.textPage != null }) return
+        val page = pages.getOrNull(chapter.requestedPage) ?: pages.firstOrNull() ?: return
+        pageMeasurementJob?.cancel()
+        pageMeasurementJob = viewModelScope.launchIO {
+            val status = page.statusFlow.first { it is Page.State.Ready || it is Page.State.Error }
+            if (status !is Page.State.Ready) return@launchIO
+            // A viewer that already knows the size hands it over; otherwise the page is measured
+            // from its header, which costs a read and no decode.
+            val size = page.predictedImageSize
+                ?.takeIf { it.isValid }
+                ?.let { it.width to it.height }
+                ?: PageSizeReader.read(page.stream ?: return@launchIO)
+                ?: return@launchIO
+            if (!AutoWebtoonPolicy.isLongStrip(size.first, size.second)) return@launchIO
+            if (state.value.autoWebtoonDetected) return@launchIO
+            mutableState.update { it.copy(autoWebtoonDetected = true) }
+        }
     }
 
     // KMK <--
@@ -1652,6 +1846,19 @@ class ReaderViewModel(
 
     fun openPageDialog(page: ReaderPage/* SY --> */, extraPage: ReaderPage? = null/* SY <-- */) {
         mutableState.update { it.copy(dialog = Dialog.PageActions(page, extraPage)) }
+        // KMK --> Individual chapter-page bookmarks, kept separate from chapter bookmarks/read state.
+        viewModelScope.launch {
+            val pageBookmarked = isReaderPageBookmarked(page)
+            mutableState.update { state ->
+                val dialog = state.dialog
+                if (dialog is Dialog.PageActions && dialog.page == page && dialog.extraPage == extraPage) {
+                    state.copy(dialog = dialog.copy(pageBookmarked = pageBookmarked))
+                } else {
+                    state
+                }
+            }
+        }
+        // KMK <--
     }
 
     fun openSettingsDialog() {
@@ -1819,6 +2026,16 @@ class ReaderViewModel(
         // Mihon -->
         val initError: Throwable? = null,
         // Mihon <--
+
+        // KMK -->
+        /**
+         * Whether the manga's own pages turned out to be a long strip.
+         *
+         * Set once a page of the chapter has been measured; the reader asks for a rebuild when
+         * it flips, because the viewer that was built for a paged comic cannot show a strip.
+         */
+        val autoWebtoonDetected: Boolean = false,
+        // KMK <--
     ) {
         val currentChapter: ReaderChapter?
             get() = viewerChapters?.currChapter
@@ -1880,7 +2097,16 @@ class ReaderViewModel(
             // SY -->
             val extraPage: ReaderPage? = null,
             // SY <--
+            // KMK --> Separate per-page bookmark, not the chapter bookmark in [bookmarked].
+            val pageBookmarked: Boolean = false,
+            // KMK <--
         ) : Dialog
+
+        // KMK -->
+        data class PageBookmarks(
+            val bookmarks: List<PageBookmarkListItem>,
+        ) : Dialog
+        // KMK <--
 
         // SY -->
         data object AutoScrollHelp : Dialog
@@ -1912,5 +2138,16 @@ class ReaderViewModel(
 
         /** Opening form of a `data:` URI — the spelling the document inliner embeds with. */
         private const val DATA_URI_PREFIX = "data:"
+
+        /**
+         * The reading modes that mean "a continuous viewer".
+         *
+         * The translation overlay is paged-only, so this set is also what the overlay's gate
+         * watches: a candidate in it is declined while the overlay is on.
+         */
+        val CONTINUOUS_MODES = setOf(
+            ReadingMode.WEBTOON.flagValue,
+            ReadingMode.CONTINUOUS_VERTICAL.flagValue,
+        )
     }
 }

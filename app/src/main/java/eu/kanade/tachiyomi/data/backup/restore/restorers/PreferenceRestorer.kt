@@ -62,6 +62,7 @@ class PreferenceRestorer(
         val prefs = preferenceStore.getAll()
         toRestore.forEach { preference ->
             val key = preference.key
+            if (isRelocatedMangaPreferenceKey(key)) return@forEach
             val value = preference.value ?: return@forEach
             try {
                 when (value) {

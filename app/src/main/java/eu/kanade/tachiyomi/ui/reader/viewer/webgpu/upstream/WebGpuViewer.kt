@@ -60,6 +60,9 @@ import eu.kanade.tachiyomi.ui.reader.model.DownloadStream
 import eu.kanade.tachiyomi.ui.reader.model.ReaderChapter
 import eu.kanade.tachiyomi.ui.reader.model.ReaderPage
 import eu.kanade.tachiyomi.ui.reader.model.ViewerChapters
+// KMK --> Existing reader navigation-overlay bridge.
+import eu.kanade.tachiyomi.ui.reader.navigationOverlayRequest
+// KMK <--
 import eu.kanade.tachiyomi.ui.reader.setting.GeneralSettings
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderPreferences
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderPreferences.TransitionAnimation
@@ -72,7 +75,7 @@ import eu.kanade.tachiyomi.ui.reader.viewer.ReaderPageImageView.ZoomStartPositio
 import eu.kanade.tachiyomi.ui.reader.viewer.Viewer
 // KMK --> Reviewed Hyoukan compatibility hook; see FEATURE_LEDGER.md.
 import eu.kanade.tachiyomi.ui.reader.viewer.ViewerNavigation
-import eu.kanade.tachiyomi.ui.reader.viewer.ViewerNavigation.NavigationRegion
+import eu.kanade.tachiyomi.ui.reader.viewer.ViewerNavigationAction
 // KMK <--
 import eu.kanade.tachiyomi.ui.reader.viewer.collectChanges
 import eu.kanade.tachiyomi.ui.reader.viewer.mouseWheelPaging
@@ -208,9 +211,6 @@ open class WebGpuViewer(
      * Outlives [pageCache]: every page after one of these depends on it, long since evicted.
      */
     private val loneIndices = HashMap<Long?, TreeSet<Int>>()
-    // KMK --> Reviewed Hyoukan compatibility hook; see FEATURE_LEDGER.md.
-    private val featurePageListWatch = PageListWatch()
-    // KMK <--
 
     /** Chapters [preloadChapterThenRetry] is already waiting on, by id. */
     private val chapterPreloadsInFlight = HashSet<Long?>()
@@ -396,10 +396,12 @@ open class WebGpuViewer(
         }
 
     private fun updateNavigationOverlay() {
-        activity.binding.navigationOverlay.setNavigation(
-            navigation,
-            general.navigationOverlayOnStart || forceNavigationOverlay,
+        val request = navigationOverlayRequest(
+            showOnStart = general.navigationOverlayOnStart,
+            force = forceNavigationOverlay,
         )
+        forceNavigationOverlay = request.remainingForce
+        activity.binding.navigationOverlay.setNavigation(navigation, request.show)
     }
     // KMK <--
 
@@ -589,7 +591,7 @@ open class WebGpuViewer(
         // KMK <--
         toRemove.state = PageState.IDLE
         // Through the pin: a decode that swapped this page's image leaves its spread unguarded.
-        (toRemove as? ViewerReaderPage)?.spreadPage?.let(::cleanupImage)
+        (toRemove as? ViewerReaderPage)?.let { replaceSpreadPage(it, null) }
         cleanupImage(toRemove.imagePage)
         return true
     }
@@ -598,7 +600,9 @@ open class WebGpuViewer(
     /** Re-pair existing decoded images after the transient spread-shift action; no re-decode. */
     internal fun refreshSpreadPairing() {
         synchronized(lock) {
-            pageCache.values.forEach { (it as? ViewerReaderPage)?.spreadPage = null }
+            pageCache.values.forEach {
+                (it as? ViewerReaderPage)?.let { page -> replaceSpreadPage(page, null) }
+            }
         }
         viewerState.invalidate()
     }
@@ -622,11 +626,16 @@ open class WebGpuViewer(
             clearFeaturePageLoad(page)
             loadJobs.remove(pageKey(page))?.cancel()
             watchJobs.remove(pageKey(page))?.cancel()
+            // KMK --> A stream that is still running owns the page, so it goes with the recovery:
+            // a page owned by a stream nobody waits for is a page nobody decodes.
+            page.streamJob?.cancel()
+            page.streaming = false
+            // KMK <--
             if (rebuild) {
                 pageCache.remove(pageKey(page))
                 decodeQueue.remove(page)
                 page.state = PageState.IDLE
-                page.spreadPage?.let(::cleanupImage)
+                replaceSpreadPage(page, null)
                 cleanupImage(page.imagePage)
                 val action = recoveredPageAction(wasCurrent = currentPage === page, requeue = requeue)
                 if (action.installReplacement) {
@@ -777,6 +786,17 @@ open class WebGpuViewer(
 
         /** A streaming decode owns the page. Under [lock]. */
         internal var streaming = false
+
+        // KMK --> A stream that made no progress can hand the page to the whole-file decode.
+        /** The streaming decode's job; the whole-file decode cancels it when it takes the page. Under [lock]. */
+        internal var streamJob: Job? = null
+
+        /** The streaming decode's trace, so the page can be handed over without orphaning it. Under [lock]. */
+        internal var streamTrace: DecodeTrace? = null
+
+        /** When the streaming decode last made progress, in uptime millis. Under [lock]. */
+        internal var streamProgressAt = 0L
+        // KMK <--
 
         /** Not counted by [isDecoded], and nor is the reader's chrome, which is always "decoded". */
         @Volatile
@@ -956,7 +976,7 @@ open class WebGpuViewer(
         // KMK <--
 
         if (page.spreadPosition == SpreadPosition.SINGLE) {
-            page.spreadPage = null
+            replaceSpreadPage(page, null)
             return imagePage
         }
 
@@ -985,12 +1005,16 @@ open class WebGpuViewer(
         // keeps animating independently via its own already-running frame loop - no copying of
         // animation state needed. The other slot is simply null when there's no partner (yet).
         val spread = ImagePage.ImageSpread(left, right)
-        page.spreadPage = spread
+        replaceSpreadPage(page, spread)
         // KMK --> Reviewed Hyoukan compatibility hook; see FEATURE_LEDGER.md.
         maybeScheduleSpreadHeightMatch(page, spread, spreadPartner(page))
         // KMK <--
         return spread
     }
+
+    // KMK --> Continuous render walks share their relative navigation work.
+    private val continuousPageWalk = RelativePageWalk<ViewerPage>(lock)
+    // KMK <--
 
     init {
         // KMK --> Built-ins are idempotent; post-decode features see every upstream decode path.
@@ -1004,13 +1028,30 @@ open class WebGpuViewer(
             fetchPage = fetch@{ index ->
                 val current = currentPage ?: return@fetch null
 
+                // KMK --> A continuous frame asks for 0..N in several passes. Resolve its relative
+                // navigation through the measured page-walk policy instead of restarting at the
+                // anchor for every index; paged spread navigation stays canonical below.
+                if (isContinuous) {
+                    val anchor = getSpreadAnchor(current)
+                    return@fetch continuousPageWalk.resolveAndUse(
+                        index = index,
+                        anchor = anchor,
+                        step = ::nextPage,
+                        isValid = ::pageInCache,
+                    ) { page ->
+                        preloadPage(page, prioritize = true)
+                        buildSpreadPage(page)
+                    }
+                }
+                // KMK <--
+
                 // For index 0, return the current spread
                 if (index == 0) {
                     // KMK --> A render fetch is demand, including when no page boundary was crossed.
                     val anchor = getSpreadAnchor(current)
                     preloadPage(anchor, prioritize = true)
-                    // KMK <--
                     return@fetch buildSpreadPage(anchor)
+                    // KMK <--
                 }
 
                 // Navigate by spreads from current
@@ -1032,12 +1073,10 @@ open class WebGpuViewer(
                 if (readerPage?.imagePage is ErrorPage) {
                     retryLoad(readerPage)
                 } else {
-                    when (navigation.getAction(PointF(offset.x, offset.y))) {
-                        NavigationRegion.MENU -> activity.toggleMenu()
-                        NavigationRegion.NEXT -> if (isReversed) moveToPrevious() else moveToNext()
-                        NavigationRegion.PREV -> if (isReversed) moveToNext() else moveToPrevious()
-                        NavigationRegion.RIGHT -> if (isReversed) moveLeft() else moveRight()
-                        NavigationRegion.LEFT -> if (isReversed) moveRight() else moveLeft()
+                    when (navigation.actionOf(navigation.getAction(PointF(offset.x, offset.y)))) {
+                        ViewerNavigationAction.MENU -> activity.toggleMenu()
+                        ViewerNavigationAction.FORWARD -> moveForward()
+                        ViewerNavigationAction.BACKWARD -> moveBackward()
                     }
                 }
                 // KMK <--
@@ -1281,7 +1320,7 @@ open class WebGpuViewer(
 
     override fun destroy() {
         // KMK --> Reviewed Hyoukan compatibility hook; see FEATURE_LEDGER.md.
-        saveFeaturePosition()
+        saveFeaturePosition(force = true)
         // KMK <--
         // Before the interrupt: taken mid-decode, only the flag stops the worker parking.
         destroyed = true
@@ -1335,7 +1374,7 @@ open class WebGpuViewer(
     override fun getView(): View = androidView
 
     override fun onActivityStop() {
-        saveFeaturePosition()
+        saveFeaturePosition(force = true)
         setMemoryReaderActive(false)
     }
 
@@ -1498,7 +1537,9 @@ open class WebGpuViewer(
         val watch = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 val downloadProgressJob = launch {
-                    page.page.progressFlow.collect { value ->
+                    // KMK --> Coalesce presentation-only progress instead of recomposing per tick.
+                    page.page.progressFlow.forLoadingProgress().collect { value ->
+                        // KMK <--
                         // Set under the lookup's lock, or an eviction's cleanup() lands between.
                         synchronized(lock) {
                             if (!pageInCache(page)) return@collect
@@ -1578,6 +1619,48 @@ open class WebGpuViewer(
             return
         }
 
+        // KMK --> Who owns the page? A healthy streaming decode keeps it, a stalled one hands it
+        // over: the whole file is already complete, and waiting for a stream that will never
+        // finish leaves the reader on a strip of the page. The check comes before the trace is
+        // begun, because a second trace for the same page would hide the stream's own trace from
+        // the watchdog - and the watchdog is what recovers a stream that stops making progress.
+        val ownership = synchronized(lock) {
+            val resolved = resolveDecodeOwnership(
+                pageCached = pageInCache(page),
+                decoded = page.isDecoded,
+                streaming = page.streaming,
+                nowMs = SystemClock.uptimeMillis(),
+                lastProgressAtMs = page.streamProgressAt,
+                sourceReady = page.page.status == Page.State.Ready,
+            )
+            when (resolved) {
+                DecodeOwnership.WholeFile -> {
+                    if (page.streaming) {
+                        // The stream stopped making progress: take the page and let the stream die.
+                        // Its trace is finished first, so the watchdog watches the decode that is
+                        // actually running and not the one that was abandoned.
+                        val streamTrace = page.streamTrace
+                        if (streamTrace != null) {
+                            finishFeatureDecode(page, streamTrace, "handed-over")
+                        }
+                        page.streamJob?.cancel()
+                        page.streaming = false
+                    }
+                    resolved
+                }
+                DecodeOwnership.StreamOwns -> {
+                    // The stream owns the page and is alive: leave it, and its trace, alone.
+                    page.state = PageState.IDLE
+                    resolved
+                }
+                DecodeOwnership.Gone -> {
+                    if (pageInCache(page)) page.state = PageState.IDLE
+                    resolved
+                }
+            }
+        }
+        if (ownership != DecodeOwnership.WholeFile) return
+
         // KMK --> One trace spans every early return, transform failure and native decode failure.
         val trace = beginFeatureDecode(page)
         try {
@@ -1608,8 +1691,9 @@ open class WebGpuViewer(
             }
 
             stream.use { input ->
+                // KMK --> The page may have been evicted while its stream was being opened.
                 synchronized(lock) {
-                    if (!pageInCache(page) || page.isDecoded || page.streaming) {
+                    if (!pageInCache(page) || page.isDecoded) {
                         finishFeatureDecode(page, trace, "cancelled")
                         if (pageInCache(page)) page.state = PageState.IDLE
                         return
@@ -1685,18 +1769,26 @@ open class WebGpuViewer(
     }
 
     /** Decodes [page] while it downloads; on failure the whole-file decode takes over. */
-    private fun startStreamDecode(page: ViewerReaderPage, live: DownloadStream) {
-        // KMK --> Byte transforms need a complete source; post-decode-only extensions keep streaming.
-        if (bypassStreamingForFeatures()) return
+    // KMK --> Page-specific byte transforms need a complete source; inactive ones keep streaming.
+    private suspend fun startStreamDecode(page: ViewerReaderPage, live: DownloadStream) {
+        if (bypassStreamingForFeatures(page)) return
         // KMK <--
         synchronized(lock) {
             if (!pageInCache(page) || page.isDecoded || page.streamedFrom?.get() === live) return
             page.streamedFrom = WeakReference(live)
         }
         scope.launch(streamDispatcher) {
+            val self = coroutineContext[Job]
             val claimed = synchronized(lock) {
                 val ok = pageInCache(page) && !page.isDecoded && page.page.status == Page.State.DownloadImage
-                if (ok) page.streaming = true
+                if (ok) {
+                    page.streaming = true
+                    // KMK --> The stream's job and its progress, so the whole-file decode can take
+                    // the page over from a stream that stopped making progress.
+                    page.streamJob = self
+                    page.streamProgressAt = SystemClock.uptimeMillis()
+                    // KMK <--
+                }
                 ok
             }
             if (!claimed) return@launch
@@ -1706,10 +1798,16 @@ open class WebGpuViewer(
             val trace = beginFeatureDecode(page)
             enterPipelineStage(page, trace, PageStage.VALIDATE)
             // KMK <--
+            synchronized(lock) { page.streamTrace = trace }
             try {
                 live.reader().use { reader ->
                     // KMK --> Sniff without consuming the stream, then retain upstream's partial decode.
                     reader.await(64, STREAM_WAIT_MS)
+                    // KMK --> The header arrived: that is progress the deadline can measure.
+                    if (reader.available() > 0) {
+                        synchronized(lock) { page.streamProgressAt = SystemClock.uptimeMillis() }
+                    }
+                    // KMK <--
                     val verdict = PageBytesValidator.inspect(live.peek(64 * 1024))
                     if (!verdict.isAcceptable) {
                         throw IOException(verdict.detail ?: "Invalid streaming image bytes")
@@ -1723,8 +1821,10 @@ open class WebGpuViewer(
                         override fun available() = 0
                     }
                     logcat(LogPriority.INFO) { "Decoding while downloading ${pageName(page)}" }
-                    // KMK --> Reviewed Hyoukan compatibility hook; see FEATURE_LEDGER.md.
-                    enterPipelineStage(page, trace, PageStage.DECODE)
+                    // KMK --> The stream traces under its own stage: the watchdog has to see it,
+                    // because a stream that stops making progress is recovered by handing the page
+                    // to the whole-file decode - which the watchdog's ladder does.
+                    enterPipelineStage(page, trace, PageStage.STREAM)
                     // KMK <--
                     val chunk = ByteArray(STREAM_CHUNK)
                     ImageDecoder.open(headerOnly, complete = false).let { dec ->
@@ -1737,11 +1837,28 @@ open class WebGpuViewer(
                             if (fed) return@buildPage false
                             while (reader.available() == 0 && !reader.ended) {
                                 if (!synchronized(lock) { pageInCache(page) }) return@buildPage false
+                                // KMK --> No bytes for the deadline: the download stalled, so the
+                                // stream hands the page back to the whole-file decode, which
+                                // already holds the finished file.
+                                if (synchronized(lock) {
+                                        streamProgressStalled(SystemClock.uptimeMillis(), page.streamProgressAt)
+                                    }
+                                ) {
+                                    throw IOException("Streaming decode made no progress")
+                                }
+                                // KMK <--
                                 reader.await(1, STREAM_WAIT_MS)
                             }
                             val gap = fedAt + STREAM_BATCH_MS - SystemClock.uptimeMillis()
                             if (gap > 0) reader.await(Int.MAX_VALUE, gap)
-                            while (reader.available() > 0) dec.pushData(chunk, 0, reader.read(chunk))
+                            while (reader.available() > 0) {
+                                val read = reader.read(chunk)
+                                if (read <= 0) break
+                                dec.pushData(chunk, 0, read)
+                                // KMK --> Bytes arriving are the progress the deadline measures.
+                                synchronized(lock) { page.streamProgressAt = SystemClock.uptimeMillis() }
+                                // KMK <--
+                            }
                             fedAt = SystemClock.uptimeMillis()
                             if (reader.ended) {
                                 dec.markComplete()
@@ -1780,6 +1897,12 @@ open class WebGpuViewer(
                 // KMK <--
                 synchronized(lock) {
                     page.streaming = false
+                    // KMK --> The stream's job goes with it, and the page goes back on the queue
+                    // when nothing else owns it: the whole-file decode is the path to the image.
+                    if (page.streamJob === self) page.streamJob = null
+                    if (page.streamTrace === trace) page.streamTrace = null
+                    page.streamProgressAt = 0L
+                    // KMK <--
                     // Failed download: the error, with Retry.
                     val preview = page.preview
                     val status = page.page.status
@@ -1789,8 +1912,12 @@ open class WebGpuViewer(
                         cleanupImage(preview)
                         viewerState.invalidate()
                     }
-                    if (pageInCache(page) && !page.isDecoded && page.state == PageState.IDLE &&
-                        page.page.status == Page.State.Ready
+                    if (rearmAfterStream(
+                            pageCached = pageInCache(page),
+                            decoded = page.isDecoded,
+                            sourceReady = page.page.status == Page.State.Ready,
+                            ownerIdle = page.state == PageState.IDLE,
+                        )
                     ) {
                         queueForDecode(page, prioritize = currentPage?.let { pageKey(it) == pageKey(page) } ?: false)
                     }
@@ -2071,12 +2198,16 @@ open class WebGpuViewer(
             val firstDuration = firstFrame.duration
             firstFrame.close()
             // KMK --> A rebuild during upload invalidates the whole result, not just its tile cache.
-            if (!uploadIsOnCurrentDevice(
-                    generationBeforeUpload,
-                    WebGpuRenderer.deviceGeneration,
-                    WebGpuRenderer.deviceGeneration,
-                )
-            ) {
+            val generationAfterUpload = WebGpuRenderer.deviceGeneration
+            fun rejectUploadAfterRebuild(): Boolean {
+                if (uploadIsOnCurrentDevice(
+                        generationBeforeUpload,
+                        generationAfterUpload,
+                        WebGpuRenderer.deviceGeneration,
+                    )
+                ) {
+                    return false
+                }
                 orphan?.let { ImagePage.ImageSingle(it).cleanup() }
                 orphan = null
                 synchronized(lock) {
@@ -2090,14 +2221,20 @@ open class WebGpuViewer(
                         queueForDecode(page, prioritize = true)
                     }
                 }
-                return
+                return true
             }
+            if (rejectUploadAfterRebuild()) return
             // KMK <--
 
             // KMK --> Reviewed Hyoukan compatibility hook; see FEATURE_LEDGER.md.
             var decoded = false
             // KMK <--
             synchronized(lock) {
+                // KMK --> Recheck under the adoption lock: the earlier acceptance and this block
+                // are separate, and a rebuild between them must requeue rather than install a
+                // retired texture that can never decode itself back into existence.
+                if (rejectUploadAfterRebuild()) return
+                // KMK <--
                 val target = when {
                     // Evicted.
                     !pageInCache(page) -> null
@@ -2334,6 +2471,8 @@ open class WebGpuViewer(
         synchronized(lock) {
             val cachedPage = findInCache(pageKey(page)) ?: return
             if (cachedPage is ViewerReaderPage) {
+                // KMK --> Decoded render fetches need no demand tracking or retry lookups.
+                if (!renderDemandWorkNeeded(cachedPage.isDecoded)) return
                 // KMK --> Render demand tracks genuine absence and cannot immediately undo GIVE_UP.
                 if (prioritize) noteFeatureDemand(cachedPage)
                 if (featureDecodeRetryAllowed(cachedPage)) queueForDecode(cachedPage, prioritize)
@@ -2443,29 +2582,9 @@ open class WebGpuViewer(
         val pages = chapters.currChapter.pages
         if (pages.isNullOrEmpty()) return
 
-        // KMK --> A split replaces the live list, not the viewer. Retire shells that could name
-        // the removed parent before Mihon's normal fresh-open/requested-page logic runs.
-        if (currentPage != null && !featurePageListWatch.isUnchanged(chapters.pageListVersions())) {
-            synchronized(lock) {
-                decodeQueue.clear()
-                loadJobs.values.forEach { it.cancel() }
-                loadJobs.clear()
-                watchJobs.values.forEach { it.cancel() }
-                watchJobs.clear()
-                pageCache.values.forEach {
-                    (it as? ViewerReaderPage)?.let { page ->
-                        resetSpreadHeightRetry(page)
-                        page.clearSpreadSideState()
-                        page.spreadPage?.let(::cleanupImage)
-                    }
-                    cleanupImage(it.imagePage)
-                }
-                pageCache.clear()
-                loneIndices.clear()
-                currentPage = null
-            }
-        }
-        featurePageListWatch.reset(chapters.pageListVersions())
+        // KMK --> Keep live shells when an adjacent chapter becomes ready; no mid-session splits.
+        // Large images no longer rewrite the page list mid-session, so there is no split event to
+        // reconcile by destroying every visible shell.
         // KMK <--
         // KMK --> Reviewed Hyoukan compatibility hook; see FEATURE_LEDGER.md.
         val freshOpen = currentPage == null
@@ -2541,8 +2660,8 @@ open class WebGpuViewer(
     }
 
     private fun moveToPage(newPage: ViewerPage) {
-        // KMK --> Reviewed Hyoukan compatibility hook; see FEATURE_LEDGER.md.
-        saveFeaturePosition()
+        // KMK --> Preserve the outgoing position even when a jump follows a recent page crossing.
+        saveFeaturePosition(force = true)
         invalidateFeatureRestore()
         // KMK <--
         val previousPage = currentPage

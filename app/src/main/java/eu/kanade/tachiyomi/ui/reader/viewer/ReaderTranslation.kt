@@ -1,6 +1,7 @@
 package eu.kanade.tachiyomi.ui.reader.viewer
 
 import eu.kanade.tachiyomi.ui.reader.model.ReaderPage
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import mihon.app.di.globalAppGraph
 import mtl.sched.PageOutcome
@@ -34,9 +35,9 @@ object ReaderTranslation : PageTranslator {
      * can apply. Reading the page costs a full decode-size copy, so on the default path
      * (both features off) it is pure waste multiplied by every page scrolled past.
      */
-    suspend fun needsOriginalBytes(page: ReaderPage): Boolean {
+    suspend fun needsOriginalBytes(page: ReaderPage, isContinuous: Boolean = false): Boolean {
         val mangaId = page.chapter.chapter.manga_id ?: 0L
-        if (globalAppGraph.mtlController.isEnabledForManga(mangaId)) return true
+        if (mtlAllowedForMode(isContinuous) && globalAppGraph.mtlController.isEnabledForManga(mangaId)) return true
         return UpscaleReaderBridge.isUpscaleActive(mangaId)
     }
 
@@ -68,7 +69,11 @@ object ReaderTranslation : PageTranslator {
                     pageIndex = page.index,
                     imageBytes = originalBytes,
                 ).await()
-            } catch (_: Exception) {
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                // Throwable, not Exception: an Error escaping the spine must leave the original
+                // page on screen, not take the reader's scope down with it.
                 return@launchIO
             }
             val bytes = when (outcome) {

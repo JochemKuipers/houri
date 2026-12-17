@@ -4,7 +4,7 @@
 **Commit:** 89a39453c
 **Branch:** master
 
-Houri (`applicationId app.houri`) — Android manga reader (min SDK 26, target 36, compile 37, JVM 17 / Kotlin) forked from **Mihon** + **TachiyomiSY**. Stack: Jetpack Compose + Material3, Jetpack Navigation 3 (androidx.navigation3), SQLDelight, Metro DI (+ legacy Injekt bridge).
+Hyoukan (`applicationId app.houri`) — Android manga reader (min SDK 26, target 36, compile 37, JVM 17 / Kotlin) forked from **Mihon** + **TachiyomiSY**. Stack: Jetpack Compose + Material3, Jetpack Navigation 3 (androidx.navigation3), SQLDelight, Metro DI (+ legacy Injekt bridge).
 
 **Scale:** ~2300 files, ~190k lines Kotlin/Java.
 
@@ -46,6 +46,10 @@ Houri (`applicationId app.houri`) — Android manga reader (min SDK 26, target 3
 | Branch / commit | Work directly on `master`. Do not create a feature branch and do not commit unless the user asks. |
 
 Report the expected result alongside the change so it can be checked in one pass. Only run a build when the user explicitly requests it in that request.
+
+### Verify on-device
+
+**Every change is verified on a running device before it is called done** — the emulator or a physical device connected over adb, driven through mobile MCP (never adb for what the MCP can do). Unit tests and offline harnesses are the first pass, not the verdict: exercise the real app for the affected flow (reader, upscaling, MTL, settings, library), and confirm the observable behavior actually changed. If no device is available, say so explicitly instead of implying the change was verified.
 
 ### Fast offline syntax check (agents may run this)
 
@@ -98,6 +102,12 @@ then reports the missing symbols as unresolved references far from their real li
 count, because almost all of them come from the absent project classpath. It runs neither spotless
 nor ktlint. It does not replace a real `scripts/bugsanitizer/run.sh` build — it just catches the class
 of mistake that would otherwise only show up there.
+
+It also never compiles **Gradle build scripts**. A harness can compile a `buildSrc` function such as
+`GoogleDriveOAuth.resolveRedirect`, but not the `app/build.gradle.kts` call site that passes its
+arguments — a renamed parameter there fails only at Gradle's script-compilation step, which is the
+first thing CI runs. After editing build logic *and* its call site, run the real build before
+pushing: a green harness suite says nothing about it.
 
 Use it for the fast first pass; a real build is `scripts/bugsanitizer/run.sh` (see
 [Mandatory rules](#mandatory-rules-for-ai-agents)).
@@ -299,7 +309,9 @@ arm64/armeabi no-MTL ones), which the in-app updater reads via `AppUpdateChecker
 an unminified beta starts several times slower on low-end devices (issue #78). Publishing needs
 the `BETA_RELEASE_TOKEN` repository secret (a token with release write access to `houri-beta`;
 the default `GITHUB_TOKEN` cannot reach another repository). Without it the job warns and skips
-so master stays green.
+so master stays green. Public release titles and APK filenames use **Hyoukan**; the beta repository
+name and `app.houri` remain compatibility identifiers. `beta_baseline.py` deliberately accepts both
+current `Hyoukan beta` and historical `Houri beta` release names when locating the previous baseline.
 
 **The beta change gate.** A push only earns a release when the app itself changed.
 `.github/scripts/beta_change_gate.py` compares the tree of the pushed commit with the tree the
@@ -470,6 +482,7 @@ Commands: same as [Build & CI](#build--ci), except verification is `assembleDebu
 - `local.properties` is `.gitignore`d — it must be recreated if missing (the update script handles this).
 - No Android emulator or device is available on the Cloud VM, so `installDebug` will fail. Build verification is done via `assembleDebug`.
 - `google-services.json` and `client_secrets.json` are not present (CI secrets); builds without `-Pinclude-telemetry` succeed without them.
+- The Google Drive OAuth redirect is resolved by the build from `app/src/main/assets/client_secrets.json` (see `buildSrc/.../GoogleDriveOAuth.kt`): the `redirect_uris` the shipped client lists, else the scheme Google derives from its client id, else the inherited `eu.kanade.google.oauth:/oauth2redirect`. `-PgoogleDriveRedirect=` overrides it. The manifest answers on the scheme of that redirect, so the placeholder `googleDriveRedirectScheme` must stay set in `app/build.gradle.kts`.
 - Gradle daemon may use significant memory (`-Xmx4g` in `gradle.properties`). If OOM occurs, kill and restart the daemon with `./gradlew --stop`.
 
 <!-- BEGIN basemind (managed by `basemind init`) -->

@@ -10,55 +10,18 @@ files moved. See .github/scripts/release_notes.py.
 
 ### New
 
-- **The EPUB reader can show whole-book progress at the top of the screen.** The read-only bar includes a percentage and stays visible while reading or using the reader controls. Turn it on or off with **Show whole-book progress** in the book-reading settings; it is on by default.
-
-- **The book reader's status line can show the current chapter's page count.** Enable **Chapter** and **Page count** in the reading-appearance settings to see progress such as `Chapter 43 (1/11)`. Continuous, paged, and double-page layouts are supported, and the count follows font changes, image loading, and rotation.
-
-- **Hyoukan has a new Frozen Book icon throughout the app.** The launcher variants, splash screen, notifications, repository artwork, and Discord presence use the new design, with the complete book-and-crystal mark optically centered for better visual balance. The original pineapple remains available as **Houri (legacy)** in the built-in launcher icon choices.
-
-- **Every built-in app icon can now be used for a custom home-screen shortcut.** Choose Glacier, Midnight, Sakura, Ocean, Ember, Paper, or Houri (legacy) as a preset alongside your uploaded images, optionally add a custom name, and pin the result without changing the installed app’s selected launcher icon.
-
 ### Improve
 
-- **Translation contributions now go to Hyoukan's own Weblate project.** The in-app **Translate** link and contribution docs point to https://hosted.weblate.org/projects/hyoukan/ instead of upstream Komikku.
-
-- **The WebGPU reader now builds on Mihon's v60 reader and renderer while retaining Hyoukan's reading features.** Upstream decode-while-downloading, animated pages, HDR/gain-map input, Compose chapter pages, and configurable WGSL filters/samplers work alongside the existing upscaling, translation, spreads, position restore, memory budgeting, and diagnostics. Keeping those extensions in a separate compatibility layer also makes future upstream reader updates easier to carry forward.
-
-- **The WebGPU loading screen keeps its custom rotating icon, percentage, and current loading stage.** Its artwork is the new Frozen Book/crystal Hyoukan icon from the current app release rather than the old pineapple, tinted to remain visible on the reader background. Continuous pages can also reserve their decoded aspect ratio as soon as the image header is known, avoiding a jump when the page finishes.
-
-- **WebGPU device setup now follows upstream v60 on every adapter.** The reader uses the same Compatibility device configuration for initial creation and recovery instead of maintaining a separate optional core-feature upgrade; Hyoukan's recovery, PowerVR safeguards, and diagnostics remain in place.
+- Library updates are much faster when most of your library sits on one or two sources. Up to two entries of the same source now update at once, five entries overall, and one large source no longer makes every other source wait for its whole list to finish.
 
 ### Fix
 - **SyncYomi v2 no longer fails sync when the server returns a preference without a value (key-only / empty proto3 records are skipped instead of aborting the restore)**
 
-- **Long-strip WebGPU scrolling no longer jumps across pages or chapters while pages are still loading.** Flinging now stops at the first unmeasured page instead of carrying the remaining scroll distance through every later placeholder.
-
-- **Long-strip WebGPU loading pages show the spinning book, percentage, and status text again.** The loading UI stays within the first viewport and at its intended size, including side-padded columns, instead of being centred far down the full strip or left invisible on a black page.
-
-- **WebGPU loading progress no longer freezes or stays blank when Hold until final is enabled.** Percentage, status, animation, and streaming previews continue updating while the final image loads.
-
-- **WebGPU pages no longer vanish or jump toward the chapter end when their real dimensions arrive.** Long-strip scrolling keeps the reader's absolute position as a placeholder grows, while rotation and other viewport resizing still preserve fractional progress. Streaming pages now reserve their real aspect ratio from the image header too.
-
-- **Pages exposed by zooming or taller viewports now load instead of remaining placeholders forever.** The WebGPU reader schedules everything the render walk reaches, prioritizes visible pages, and recovers downloads that have been stranded for 30 seconds without starting a decode. Recovery also selects the live replacement for a rebuilt current page instead of leaving the old destroyed page on screen.
-
-- **Visible and actively loading WebGPU pages are no longer evicted under cache or memory pressure.** Returning to a page no longer unexpectedly restarts it with a flickering placeholder, and loading placeholders no longer create phantom memory pressure before they own an image.
-
-- **WebGPU pages no longer flash through a background-only frame as they appear.** Loading-to-image and streaming-preview swaps now display the new content immediately instead of fading it under an opaque veil after the loader has already disappeared.
-
-- **Fixed a WebGPU reader initialization crash when tile caching is disabled, including on PowerVR devices.** Disabling the cache no longer interrupts viewer construction and forces an unnecessary fallback to the legacy pager.
-
-- **The WebGPU reader now detaches and drains its surface before native window teardown.** The reader's own native-window release no longer overlaps an in-flight draw when leaving the reader or changing its lifecycle.
-
-- **Pages with EXIF orientation now render correctly instead of being rotated twice.** The image decoder already applies orientation, so the WebGPU reader no longer rotates fully downloaded pages a second time; streaming and whole-file decoding now agree.
-
-- **Corrupt cached WebGPU pages now get one genuine fresh-source retry.** The reader evicts the defective cached image (and its parent image for split pages) before requerying, instead of repeatedly decoding the same cached bytes. Oversized source bodies now stop at the live memory budget during reading, and JXL pages retain their stricter decode-size guard.
-
-- **Fixed a crash when an extension handles an HTTP error.** Minified builds now retain the `HttpException` accessor that already-installed extensions call instead of failing with `NoSuchMethodError`.
-
-- **Discord activity cards show covers and the Hyoukan icon again.** Both artwork slots now use Discord-compatible images, with successful lookups cached and temporary failures retried. Incognito reading still keeps cover URLs private.
-
-- **Cloudflare challenges no longer reappear for every entry during a global library update.** Entries from the same source are checked one at a time so a solved clearance can be reused; different sources still update in parallel.
-
-- **Swiping now turns pages in the EPUB reader's paged and double-page modes.** Horizontal flings follow the book's reading direction and the existing navigation-inversion setting; continuous mode keeps its native scrolling.
-
-- **Large illustrated books no longer pin hundreds of megabytes of inline image data.** Komga and other EPUB books now read resources within their actual size limit, and the book reader's document cache is bounded by total content size as well as entry count. Oversized images fall back to streaming instead of exhausting the Java heap.
+- EH favorites sync now leaves custom subcategories and their contents intact. Remote favorite slots map only to top-level categories instead of renaming or reassigning nested categories by position.
+- The Cloudflare popup now shows only the verification captcha once it appears, rather than displaying a manga page, cover, or other website content while verification is still loading. Expanding the popup remains available as an explicit full-page fallback.
+- Cloudflare verification no longer restarts when several requests to the same site are challenged at the same time. A request now reuses the clearance another request just earned instead of deleting it and opening a second verification, which also keeps parallel library updates from tripping over each other.
+- Cloudflare verification no longer repeats itself page after page. Pages of the same site now share one verification popup, a popup that was replaced by a newer one no longer cancels the challenge you are looking at, and a site that keeps challenging every page fails with a clear message instead of opening a popup for every image.
+- A Cloudflare challenge page that cannot be located inside the popup is now shown anyway, so a verification widget in an unreachable frame can still be ticked.
+- Automatic downloaded-chapter upscaling no longer stops at reader-cache hits or gets cancelled with reader work. Every page now runs independently, and the reader cache is left untouched.
+- Google Drive sign-in now asks for the redirect the shipped OAuth client actually registered, instead of a hardcoded one that Google rejected with "redirect_uri_mismatch". Every build variant - preview, no-MTL, FOSS - answers the callback as well, so the sign-in works in all of them.
+- The WebGPU reader no longer freezes on a narrow strip of the first page of a chapter until you close and reopen it. A page whose download stalls is now decoded from the finished file instead of waiting forever for a streaming decode that never completes.

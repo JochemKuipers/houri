@@ -90,7 +90,11 @@ object NovelTypographyCss {
         // trying to express. Force dark keeps the full ladder for the same reason it keeps the
         // colour: its neutral already removed the flow's backgrounds and a publisher colour left
         // unopposed there reads as dark-on-dark.
-        val yieldsFlow = customCssActive && !forDark
+        //
+        // The follow-the-book switch asks for the same yielding without a pasted sheet: the book's
+        // own stylesheet is the stylesheet being honoured (issue #176). It is one flag on the
+        // reader's value rather than a second CSS path, so both answers stay the same rules.
+        val yieldsFlow = (customCssActive || t.followPublisherCss) && !forDark
 
         return buildString {
             appendLine("/* komikku reader typography */")
@@ -131,12 +135,29 @@ object NovelTypographyCss {
             // colour and the sizing yield to active custom CSS (see [yieldsFlow]).
             if (!yieldsFlow) appendLine(elementsRule(t, reassertedColour))
 
+            // A long URL, identifier or preformatted line must not escape the column and disappear
+            // under `overflow: hidden`. `anywhere` breaks only content that cannot fit otherwise,
+            // unlike the CJK-unsafe unconditional `word-break: break-word`. Preformatted blocks
+            // keep their whitespace but wrap at the column edge. This stays present with custom
+            // CSS; the reader's later stylesheet can still override it deliberately.
+            appendLine("body, p, div, span, li, td, th, blockquote, dd, dt, section, article, h1, h2, h3, h4, h5, h6, figcaption, small, pre {")
+            appendLine("  overflow-wrap: anywhere !important;")
+            appendLine("}")
+            appendLine("pre { white-space: pre-wrap !important; }")
+
             if (!yieldsFlow) {
                 appendLine("p, div, blockquote, li, dd, section, article {")
                 appendLine("  margin-top: 0 !important;")
                 // Paragraph indent and spacing are the reader's only when they did not bring their
                 // own stylesheet: a site's `.orv_line { margin-top: … }` is exactly this rule.
                 appendLine("  margin-bottom: var(--kmk-para) !important;")
+                appendLine("}")
+                // Table rows size to their cells, not to the prose rhythm. Applying the paragraph
+                // pair inside every cell makes a table of one-line values into equal-height tall
+                // rows; the text ladder above still controls cell font size and line height.
+                appendLine("table p, table div, table blockquote, table li, table dd, table section, table article {")
+                appendLine("  margin-top: 0 !important;")
+                appendLine("  margin-bottom: 0 !important;")
                 appendLine("}")
             }
             // Paragraph indent is the publisher's; spacing is ours. Keeping both is what stops the
@@ -276,13 +297,20 @@ object NovelTypographyCss {
             "{ background-color: transparent !important; }"
 
     private fun elementsRule(t: NovelTypography, textColor: String?): String = buildString {
-        append("body, p, div, span, li, td, th, blockquote, dd, dt, section, article, h1, h2, h3, h4, h5, h6 {")
+        // The text-bearing set, not the headings: forcing the body size onto `h1`-`h6` flattened
+        // every heading to one size, so a book's whole hierarchy vanished - the reported
+        // "heading tags do not work". A heading's size is the book's (or the engine's own
+        // relative default) and scales from the base size set on `html`/`body` above.
+        append("body, p, div, span, li, td, th, blockquote, dd, dt, section, article {")
         append(" font-size: var(--kmk-font-size) !important;")
         append(" line-height: var(--kmk-line) !important;")
         if (t.fontSpacing != 0f) append(" letter-spacing: var(--kmk-tracking) !important;")
         if (t.wordSpacing != 0f) append(" word-spacing: var(--kmk-word) !important;")
         textColor?.let { append(" color: $it !important;") }
         append(" }")
+        appendLine()
+        // Headings keep their own scale; only the shared rhythm is asserted on them.
+        append("h1, h2, h3, h4, h5, h6 { line-height: var(--kmk-line) !important; }")
     }
 
     /**

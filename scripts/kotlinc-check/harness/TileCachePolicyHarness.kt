@@ -1,7 +1,8 @@
 // Runs the REAL tile-cache policy, compiled straight from renderer/TileCachePolicy.kt.
-// PowerVR cannot enable the cache; every other adapter follows the host preference.
+// PowerVR follows the host preference exactly like every other adapter.
 
 import ca.mpreg.webgpuviewer.renderer.TileCachePolicy
+import ca.mpreg.webgpuviewer.renderer.resolveTileCacheBudget
 
 private var failures = 0
 
@@ -19,8 +20,9 @@ private const val MALI = "vendor=arm arch=mali device=Mali-G76 desc=Mali-G76"
 private const val ADRENO = "vendor=qualcomm arch=adreno device=Adreno (TM) 640"
 
 fun main() {
-    // --- the PowerVR override ---------------------------------------------------------------
-    check("PowerVR cannot turn the cache on", !TileCachePolicy.isEnabled(true, POWERV))
+    // --- PowerVR follows upstream's preference ----------------------------------------------
+    check("PowerVR can turn the cache on", TileCachePolicy.isEnabled(true, POWERV))
+    check("PowerVR can turn the cache off", !TileCachePolicy.isEnabled(false, POWERV))
     check("PowerVR is recognised by its vendor id", TileCachePolicy.isPowerVr(POWERV))
     check("PowerVR is recognised case-insensitively", TileCachePolicy.isPowerVr(POWERV.uppercase()))
     check(
@@ -38,6 +40,34 @@ fun main() {
     check("Adreno keeps the cache when the switch is on", TileCachePolicy.isEnabled(true, ADRENO))
     check("an unknown adapter follows the switch", TileCachePolicy.isEnabled(true, "unknown"))
     check("a non-PowerVR description is not mistaken for one", !TileCachePolicy.isPowerVr(MALI))
+
+    // --- low-memory budget publication (issue #132) ------------------------------------------
+    val nominal = 16L * 1024 * 1024
+    val shrunk = nominal / 2
+    check(
+        "republishing the nominal budget cannot undo a low-memory shrink",
+        resolveTileCacheBudget(nominal, nominal, shrunk) == shrunk,
+    )
+    check(
+        "an unset host budget also preserves the active shrink",
+        resolveTileCacheBudget(0L, nominal, shrunk) == shrunk,
+    )
+    check(
+        "a genuinely lower host budget still shrinks",
+        resolveTileCacheBudget(shrunk / 2, nominal, shrunk) == shrunk / 2,
+    )
+    check(
+        "a second low-memory response can shrink further",
+        resolveTileCacheBudget(shrunk / 2, nominal, shrunk) == shrunk / 2,
+    )
+    check(
+        "clearing the saved low-memory marker permits restoration",
+        resolveTileCacheBudget(nominal, null, shrunk) == nominal,
+    )
+    check(
+        "ordinary budgets are clamped at zero",
+        resolveTileCacheBudget(-1L, null, 10L) == 0L,
+    )
 
     if (failures > 0) {
         println("FAILURES: $failures")

@@ -5,6 +5,7 @@ import android.graphics.BitmapFactory
 import ca.mpreg.webgpuviewer.renderer.Image
 import ca.mpreg.webgpuviewer.renderer.Image.Companion.invoke
 import ca.mpreg.webgpuviewer.viewer.ImagePage
+import eu.kanade.tachiyomi.ui.reader.viewer.mtlAllowedForMode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -21,6 +22,7 @@ private val translationSemaphore = Semaphore(2)
  * eviction from replacing the upstream page behind its back.
  */
 internal fun WebGpuViewer.scheduleTranslation(page: ViewerReaderPage, sourceBytes: ByteArray) {
+    if (!mtlAllowedForMode(isContinuous)) return
     val manager = HyoukanWebGpuRuntime.translationManager(this) ?: return
     if (sourceBytes.size !in 1..32 * 1024 * 1024) return
     if (!manager.isEnabled() || manager.isGated()) return
@@ -103,10 +105,10 @@ private fun safeTranslationCleanup(page: ImagePage) {
     runCatching { page.cleanup() }
 }
 
-private fun invalidateTranslationSpreads(page: ViewerReaderPage) {
-    page.spreadPage = null
-    (page.prev as? ViewerReaderPage)?.spreadPage = null
-    (page.next as? ViewerReaderPage)?.spreadPage = null
+private fun WebGpuViewer.invalidateTranslationSpreads(page: ViewerReaderPage) {
+    replaceSpreadPage(page, null)
+    (page.prev as? ViewerReaderPage)?.let { replaceSpreadPage(it, null) }
+    (page.next as? ViewerReaderPage)?.let { replaceSpreadPage(it, null) }
 }
 
 /** Selects the translated image, or the original when compare mode is enabled. */
@@ -123,7 +125,7 @@ internal fun WebGpuViewer.displayTranslationPage(
 }
 
 internal fun WebGpuViewer.applyTranslationCompare() {
-    HyoukanWebGpuRuntime.translationPages(this).forEach(::invalidateTranslationSpreads)
+    HyoukanWebGpuRuntime.translationPages(this).forEach { invalidateTranslationSpreads(it) }
     viewerState.invalidate()
 }
 

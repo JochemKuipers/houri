@@ -26,6 +26,7 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.fastCoerceIn
@@ -130,39 +131,59 @@ class ErrorPage internal constructor(
 }
 
 // KMK --> The fork's custom loading screen and predicted aspect on Mihon's Compose host.
+/**
+ * Progress and stage for one page's loading chrome.
+ *
+ * They live in this holder rather than on [ProgressPage] because a page's shell can be replaced
+ * while it loads (header validation swaps in a sized twin); the loader keeps writing to the
+ * original, so a copy on the replacement would freeze the visible percentage and stage.
+ */
+class LoadingChromeState {
+    var progress by mutableFloatStateOf(0f)
+    var stageText by mutableStateOf<String?>(null)
+}
+
 class ProgressPage(
     viewer: WebGpuViewer,
     predicted: PredictedImageSize? = null,
+    internal val chrome: LoadingChromeState = LoadingChromeState(),
 ) : ReaderComposePage(viewer, viewer.loadingPageSize(predicted)) {
 // KMK <--
     init {
         isPlaceholder = true
     }
 
+    // KMK --> Continuous loaders stay live; no full-page animated texture captures.
+    override val usesLiveWindow: Boolean get() = viewer is WebGpuViewerContinuous
+    // KMK <--
+
     /**
      * 0 to 1. On the page, not in the composition, which is dropped when the page goes out of
      * reach. Written from the loader's collector; snapshot state takes writes from any thread.
      */
     var progress: Float
-        get() = progressState
+        get() = chrome.progress
         set(value) {
-            progressState = value.fastCoerceIn(0f, 1f)
+            chrome.progress = value.fastCoerceIn(0f, 1f)
         }
-
-    private var progressState by mutableFloatStateOf(0f)
 
     // KMK --> The decode pipeline's human-readable stage, independent of download percentage.
     var stageText: String?
-        get() = stageTextState
+        get() = chrome.stageText
         set(value) {
-            stageTextState = value
+            chrome.stageText = value
         }
-
-    private var stageTextState by mutableStateOf<String?>(null)
+    // KMK <--
 
     @Composable
     private fun ProgressContent() {
-        HyoukanLoadingScreen(progress, stageText)
+        // The page background is the reader's, chosen independently of the app theme; deriving
+        // the chrome colour from it keeps the icon, percentage and stage legible in both.
+        CompositionLocalProvider(
+            LocalContentColor provides Color(loadingChromeContentColor(viewer.readerBackgroundColor())),
+        ) {
+            HyoukanLoadingScreen(progress, stageText)
+        }
     }
     // KMK <--
 
@@ -188,12 +209,15 @@ class ProgressPage(
                 ),
                 viewportHeight = configuration.screenHeightDp.toFloat(),
             )
+            // An unmeasured page has no first viewport yet; the chrome still needs a frame, or the
+            // icon, percentage and stage are clipped to nothing while the page loads.
+            val chromeHeight = loadingChromeHeight(layout, configuration.screenHeightDp.toFloat())
             Box(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .fillMaxWidth()
-                    .height(layout.firstViewportHeight.dp)
-                    .padding(top = layout.firstViewportHeight.dp * STRIP_PROGRESS_TOP_FRACTION),
+                    .height(chromeHeight.dp)
+                    .padding(top = chromeHeight.dp * STRIP_PROGRESS_TOP_FRACTION),
                 contentAlignment = Alignment.Center,
             ) {
                 Box(

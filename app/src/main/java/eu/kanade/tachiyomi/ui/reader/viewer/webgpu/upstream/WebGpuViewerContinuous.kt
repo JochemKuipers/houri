@@ -15,6 +15,8 @@ import ca.mpreg.webgpuviewer.viewer.ImageViewerContinuousState
 import eu.kanade.tachiyomi.ui.reader.ReaderActivity
 import eu.kanade.tachiyomi.ui.reader.model.ReaderPage
 import eu.kanade.tachiyomi.ui.reader.viewer.mouseWheelPaging
+import kotlinx.coroutines.flow.launchIn
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
 import kotlin.math.max
 
@@ -34,6 +36,14 @@ class WebGpuViewerContinuous(activity: ReaderActivity, val useGap: Boolean = fal
 
     private val state get() = viewerState as ImageViewerContinuousState
 
+    // KMK --> Chapter identity comes from stable ids, with object identity as the pre-database fallback.
+    private val chapterProgress = WebGpuContinuousProgress<ReaderPage> { first, second ->
+        val firstId = first.chapter.chapter.id
+        val secondId = second.chapter.chapter.id
+        if (firstId != null && secondId != null) firstId == secondId else first.chapter === second.chapter
+    }
+    // KMK <--
+
     @Composable
     override fun Content(modifier: Modifier) {
         // KMK --> Reviewed Hyoukan compatibility hook; see FEATURE_LEDGER.md.
@@ -49,9 +59,22 @@ class WebGpuViewerContinuous(activity: ReaderActivity, val useGap: Boolean = fal
         applyContinuousFeatureSettings()
         // KMK <--
         state.backgroundColor = readerBackgroundColor()
+        // KMK --> Entry style follows its setting live.
+        state.entryAnimation = pageEntryAnimationOf(readerPreferences.pageEntryAnimation().get())
+        readerPreferences.pageEntryAnimation().changes()
+            .onEach { state.entryAnimation = pageEntryAnimationOf(it) }
+            .launchIn(scope)
+        state.entryDurationScale = pageEntryDurationScaleOf(readerPreferences.pageEntryDuration().get())
+        readerPreferences.pageEntryDuration().changes()
+            .onEach { state.entryDurationScale = pageEntryDurationScaleOf(it) }
+            .launchIn(scope)
+        // KMK <--
 
         state.onViewport = { readThrough ->
             val pageChanged = readThrough !== lastReadThrough
+            // KMK --> Report chapter boundaries even when read-through has not changed.
+            reportContinuousProgress(readThrough, pageChanged)
+            // KMK <--
             if (pageChanged) {
                 lastReadThrough = readThrough
                 readThrough?.let { select(it) }
@@ -79,6 +102,18 @@ class WebGpuViewerContinuous(activity: ReaderActivity, val useGap: Boolean = fal
     @Volatile
     private var lastReadThrough: ImagePage? = null
 
+    // KMK --> Chapter changes use the anchor immediately; page changes retain read-through semantics.
+    private fun reportContinuousProgress(readThrough: ImagePage?, readThroughChanged: Boolean) {
+        chapterProgress.update(
+            currentPage = (currentPage as? ViewerReaderPage)?.page,
+            readThroughPage = if (readThroughChanged) readerPageFor(readThrough) else null,
+            readThroughChanged = readThroughChanged,
+        ) { page ->
+            scope.launch { activity.onPageSelected(page) }
+        }
+    }
+    // KMK <--
+
     /**
      * Mark [imagePage] read - its bottom has cleared the viewport, which is later than
      * onPageChange's "top arrived" and the reason this mode selects from here: scrolling up to
@@ -86,21 +121,23 @@ class WebGpuViewerContinuous(activity: ReaderActivity, val useGap: Boolean = fal
      */
     private fun select(imagePage: ImagePage) {
         val page = readerPageFor(imagePage) ?: return
-        // KMK --> Reviewed Hyoukan compatibility hook; see FEATURE_LEDGER.md.
-        saveFeaturePosition()
+        // KMK --> Save read-through here; report progress through the chapter-aware path above.
+        saveFeaturePosition(readerPage = page)
         // KMK <--
-        scope.launch { activity.onPageSelected(page) }
     }
 
-    private fun readerPageFor(imagePage: ImagePage): ReaderPage? {
+    // KMK --> Resume saves resolve the same read-through page, including a null/off-window anchor.
+    internal fun readerPageFor(imagePage: ImagePage?): ReaderPage? {
         // Off the page itself: a transition page is never currentPage (the scroll walk stops
         // before it), so it is the first thing a preload evicts.
         if (imagePage is TransitionPage) return imagePage.prevChapter?.pages?.lastOrNull()
+        if (imagePage == null) return null
 
         // Only an image page needs the lookup - nothing on it names its ReaderPage. Evicted
         // means scrolled well clear of, so there is no progress left to report.
         return (viewerPageFor(imagePage) as? ViewerReaderPage)?.page
     }
+    // KMK <--
 
     override fun destroy() {
         state.onViewport = null
@@ -121,6 +158,9 @@ class WebGpuViewerContinuous(activity: ReaderActivity, val useGap: Boolean = fal
         super.moveToPage(page)
         wasAtEdge = null
         lastReadThrough = null
+        // KMK --> The base move already reported this target; reject the previous chapter's viewport.
+        chapterProgress.reset(page)
+        // KMK <--
         // Also for a jump to the page already showing, which turns nothing to slide in.
         state.resetScroll()
     }

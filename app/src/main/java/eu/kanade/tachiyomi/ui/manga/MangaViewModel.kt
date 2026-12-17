@@ -131,7 +131,6 @@ import tachiyomi.domain.chapter.interactor.UpdateChapter
 import tachiyomi.domain.chapter.model.BookmarkColor
 import tachiyomi.domain.chapter.model.Chapter
 import tachiyomi.domain.chapter.model.NoChaptersException
-import tachiyomi.domain.chapter.service.applyScanlatorVisibility
 import tachiyomi.domain.chapter.service.calculateChapterGap
 import tachiyomi.domain.history.interactor.GetReadDurationForManga
 import tachiyomi.domain.library.service.LibraryPreferences
@@ -473,6 +472,23 @@ class MangaViewModel(
         }
     }
 
+    // Construct related-series handling before screen initialization launches any async work.
+    private val relatedMangaController = RelatedMangaController(
+        uiPreferences = uiPreferences,
+        sourcePreferences = sourcePreferences,
+        trackPreferences = trackPreferences,
+        trackerManager = trackerManager,
+        mangaRepository = mangaRepository,
+        getTracks = getTracks,
+        getSequelPrequel = getSequelPrequel,
+        getDuplicateLibraryManga = getDuplicateLibraryManga,
+        networkToLocalManga = networkToLocalManga,
+        provideManga = { manga },
+        provideSuccessState = { successState },
+        updateState = { updateSuccessState(it) },
+        showError = { e -> viewModelScope.launch { snackbarHostState.showSnackbar(message = with(context) { e.formattedMessage }) } },
+    )
+
     init {
         viewModelScope.launch {
             mangaInfoTranslationController.state.collectLatest { infoUiState ->
@@ -486,11 +502,9 @@ class MangaViewModel(
                     bindMangaInfo(manga, successState?.source ?: sourceManager.getOrStub(manga.source))
                     // KMK <--
                     // KMK -->
-                    val chapterItems = chapters
-                        .applyScanlatorVisibility(
-                            priority = manga.scanlatorPriority,
-                            blacklistedChapters = manga.blacklistedChapters,
-                            rangeRules = manga.scanlatorRangeRules,
+                    val chapterItems = manga
+                        .chaptersForDisplay(
+                            chapters = chapters,
                             mergeEnabled = libraryPreferences.smartScanlatorMerge().get(),
                         )
                         // KMK <--
@@ -564,11 +578,20 @@ class MangaViewModel(
                         .map { sourceManager.getOrStub(it) },
                 )
             }
-            val chapters = if (isMergedSourceId(manga.source)) {
+            val allChapters = if (isMergedSourceId(manga.source)) {
                 getMergedChaptersByMangaId.await(mangaId, applyFilter = true)
             } else {
                 getMangaAndChapters.awaitChapters(mangaId, applyFilter = true)
             }
+            // KMK --> The first snapshot shows exactly what the live pipeline would show; without
+            // this the screen opened with every scanlator detected, and only a preference toggle
+            // (which re-emits the pipeline) applied the merge (issue #153).
+            val chapters = manga
+                .chaptersForDisplay(
+                    chapters = allChapters,
+                    mergeEnabled = libraryPreferences.smartScanlatorMerge().get(),
+                )
+                // KMK <--
                 .toChapterListItems(manga, mergedData)
             val meta = getFlatMetadata.await(mangaId)
             // SY <--
@@ -580,7 +603,7 @@ class MangaViewModel(
             val needRefreshInfo = !manga.initialized
             // KMK --> tracker stubs carry no readable chapters, so skip the
             // chapter refresh that would only fail against the tracker url.
-            val needRefreshChapter = chapters.isEmpty() && !manga.isSequelPrequelStub()
+            val needRefreshChapter = allChapters.isEmpty() && !manga.isSequelPrequelStub()
 
             // Show what we have earlier
             mutableState.update {
@@ -592,6 +615,10 @@ class MangaViewModel(
                     source = source,
                     isFromSource = isFromSource,
                     chapters = chapters,
+                    // KMK --> The scanlator dialog and blacklist sibling detection need every
+                    // upload, not just the ones the merge left visible.
+                    allChapters = allChapters,
+                    // KMK <--
                     // SY -->
                     availableScanlators = if (isMergedSourceId(manga.source)) {
                         getAvailableScanlators.awaitMerge(mangaId)
@@ -1226,22 +1253,6 @@ class MangaViewModel(
     }
     // SY <--
 
-    // Related-manga + sequel/prequel subsystem extracted to RelatedMangaController.
-    private val relatedMangaController = RelatedMangaController(
-        uiPreferences = uiPreferences,
-        sourcePreferences = sourcePreferences,
-        trackPreferences = trackPreferences,
-        trackerManager = trackerManager,
-        mangaRepository = mangaRepository,
-        getSequelPrequel = getSequelPrequel,
-        getDuplicateLibraryManga = getDuplicateLibraryManga,
-        networkToLocalManga = networkToLocalManga,
-        provideManga = { manga },
-        provideSuccessState = { successState },
-        updateState = { updateSuccessState(it) },
-        showError = { e -> viewModelScope.launch { snackbarHostState.showSnackbar(message = with(context) { e.formattedMessage }) } },
-    )
-
     internal suspend fun fetchRelatedMangasFromSource(onDemand: Boolean = false, onFinish: (() -> Unit)? = null) =
         relatedMangaController.fetchRelatedMangasFromSource(onDemand, onFinish)
 
@@ -1717,8 +1728,8 @@ class MangaViewModel(
              */
             val relatedMangaCollection: List<RelatedManga>? = null,
             val sequelPrequelEntries: List<SequelPrequelEntry>? = null,
-            // KMK --> lowercase library titles for the sequel/prequel "In library" badge
-            val sequelPrequelLibraryTitles: Set<String> = emptySet(),
+            // KMK --> actual series identity for the sequel/prequel "In library" badge
+            val sequelPrequelInLibraryKeys: Set<String> = emptySet(),
             val seedColor: Color? = manga.asMangaCover().vibrantCoverColor?.let { Color(it) },
             // KMK --> Manga-details metadata translation state (spec 2026-09-23).
             val mangaInfoUiState: MangaInfoUiState = MangaInfoUiState.Unresolved,

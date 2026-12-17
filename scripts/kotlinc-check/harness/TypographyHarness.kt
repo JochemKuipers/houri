@@ -80,6 +80,12 @@ fun main() {
     contains("justified", css, "text-align: justify")
     contains("hyphenation", css, "hyphens: auto")
     contains("paragraph spacing", css, "1.2em")
+    contains(
+        "table cells do not inherit prose paragraph spacing",
+        css,
+        "table p, table div, table blockquote, table li, table dd, table section, table article",
+    )
+    check("table margin reset is emitted after the prose rule", css.indexOf("table p, table div") > css.indexOf("margin-bottom: var(--kmk-para)"), true)
     contains("line spacing", css, "--kmk-line: 2")
     contains("font spacing", css, "0.05em")
     contains("margins order T R B L", css, "8% 12% 20% 10%")
@@ -127,6 +133,15 @@ fun main() {
     val hostile = NovelTypographyCss.styleTag(NovelTypography(fontFamily = "Evil</style><p>"))
     check("closing tag escaped", hostile.contains("</style><p>"), false)
     checkTrue("escaped form present", hostile.contains("""<\/style>"""))
+
+    // ---------------- headings keep the book's own scale ----------------
+    // The reported bug: every heading rendered at the body size, because the element ladder
+    // forced --kmk-font-size onto h1-h6 as well.
+    val headingCss = NovelTypographyCss.stylesheet(NovelTypography())
+    val sizeLadder = headingCss.lines().first {
+        it.contains("font-size: var(--kmk-font-size)") && it.contains("blockquote")
+    }
+    check("the size ladder skips the headings", sizeLadder.contains("h1"), false)
 
     // ---------------- a background implies a text colour ----------------
     // The reported bug: any background other than white made the page unreadable, because the sheet
@@ -349,6 +364,33 @@ fun main() {
         forcedYield,
         "*:not(html):not(body):not(img):not(svg):not(video):not(picture):not(source) " +
             "{ background-color: transparent !important; }",
+    )
+
+    // ---------------- the follow-the-book switch (issue #176) ----------------
+    // The same yielding, asked for without a pasted sheet: the book's own stylesheet is the one
+    // being honoured, so its heading colours, per-class sizes and margins survive.
+    val followed = NovelTypographyCss.stylesheet(NovelTypography(followPublisherCss = true))
+    check(
+        "follow the book drops the element ladder",
+        followed.contains("font-size: var(--kmk-font-size) !important; line-height: var(--kmk-line)"),
+        false,
+    )
+    check(
+        "follow the book drops the paragraph margin pair",
+        followed.contains("margin-bottom: var(--kmk-para) !important"),
+        false,
+    )
+    check(
+        "follow the book keeps the page frame",
+        followed.contains("font-size: var(--kmk-font-size) !important;"),
+        true,
+    )
+    // Force dark keeps its ladder there too: the palette is the feature, and a publisher colour
+    // left unopposed on a classed box reads as dark-on-dark.
+    contains(
+        "force dark keeps the ladder under follow-the-book",
+        NovelTypographyCss.stylesheet(NovelTypography(followPublisherCss = true, forceDark = true)),
+        "color: #ffffff !important; }",
     )
 
     // ---------------- bundled font table ----------------

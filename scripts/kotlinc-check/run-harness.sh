@@ -18,15 +18,20 @@ die() { echo "run-harness: $*" >&2; exit 1; }
 
 find_jar() {
     local jar
+    local root="$CACHE/$1/$2"
+    # A named version keeps the compiler and its stdlib on the same release: the cache can hold
+    # several Kotlin versions, and mixing a newer stdlib with an older compiler breaks resolution.
+    [ -n "${3:-}" ] && root="$root/$3"
     # Exclude -sources and -javadoc: sort -V can put the javadoc jar last, and codegen then
     # crashes with NoClassDefFoundError for org.jetbrains.annotations.NotNull.
-    jar=$(find "$CACHE/$1/$2" -name '*.jar' 2>/dev/null | grep -vE -- '-(sources|javadoc)\.jar$' | sort -V | tail -1)
-    [ -n "$jar" ] || die "could not find $1:$2 in the Gradle cache"
+    jar=$(find "$root" -name '*.jar' 2>/dev/null | grep -vE -- '-(sources|javadoc)\.jar$' | sort -V | tail -1)
+    [ -n "$jar" ] || die "could not find $1:$2${3:+:$3} in the Gradle cache"
     echo "$jar"
 }
 
-COMPILER=$(find_jar org.jetbrains.kotlin kotlin-compiler-embeddable)
-STDLIB=$(find_jar org.jetbrains.kotlin kotlin-stdlib)
+KOTLIN_VERSION=${KOTLIN_VERSION:-$(ls "$CACHE/org.jetbrains.kotlin/kotlin-compiler-embeddable" 2>/dev/null | sort -V | tail -1)}
+COMPILER=$(find_jar org.jetbrains.kotlin kotlin-compiler-embeddable "$KOTLIN_VERSION")
+STDLIB=$(find_jar org.jetbrains.kotlin kotlin-stdlib "$KOTLIN_VERSION")
 REFLECT=$(find_jar org.jetbrains.kotlin kotlin-reflect)
 COROUTINES=$(find_jar org.jetbrains.kotlinx kotlinx-coroutines-core-jvm)
 ANNOTATIONS=$(find_jar org.jetbrains annotations)
@@ -63,6 +68,7 @@ for MAIN in "$HARNESS_DIR"/*Harness.kt; do
              -o -name 'NovelNavigation.kt' -o -name 'NovelReaderTheme.kt' -o -name 'NovelBaseUrl.kt' -o -name 'NovelMarkup.kt' \
              -o -name 'NovelContinuous.kt' -o -name 'NovelInline.kt' -o -name 'NovelInlineCache.kt' \
              -o -name 'NovelPageLayout.kt' -o -name 'PageTurnAnimation.kt' \
+             -o -name 'NovelTurnPolicy.kt' -o -name 'NovelPageGeometry.kt' \
              -o -name 'NovelPlainText.kt' -o -name 'NovelStatusLine.kt' -o -name 'NovelChapterPage.kt' \
              -o -name 'NovelAutoScroll.kt' \
         2>/dev/null | sort -u
@@ -95,6 +101,9 @@ for MAIN in "$HARNESS_DIR"/*Harness.kt; do
     if [ "$NAME" = "SyncDeltaHarness" ]; then
         SOURCES=("$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/data/sync/SyncDeltaLogic.kt")
     fi
+    if [ "$NAME" = "SyncWorkHarness" ]; then
+        SOURCES=("$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/data/sync/SyncWorkRunner.kt")
+    fi
     # LibraryUpdateScheduler is the Android-free half of LibraryUpdateJob: source groups are the unit
     # of parallelism, and the real scheduler is linked here so the Cloudflare regression stays pinned.
     if [ "$NAME" = "LibraryUpdateHarness" ]; then
@@ -103,6 +112,96 @@ for MAIN in "$HARNESS_DIR"/*Harness.kt; do
     # Custom shortcut artwork precedence is pure policy, so its real source runs without Android too.
     if [ "$NAME" = "CustomShortcutIconSourceHarness" ]; then
         SOURCES=("$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/data/personalization/CustomShortcutIconSource.kt")
+    fi
+    # Navigation overlay visibility is the view's real Android-free decision policy.
+    if [ "$NAME" = "NavigationOverlayHarness" ]; then
+        SOURCES=("$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/ui/reader/NavigationOverlayPolicy.kt")
+    fi
+    # MTL's paged-only gate and automatic reader-mode interaction are pure reader policy.
+    if [ "$NAME" = "ReaderTranslationPolicyHarness" ]; then
+        SOURCES=("$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/ui/reader/viewer/ReaderTranslationPolicy.kt")
+    fi
+    # Issue #168: the rule that recognises a long strip from the page's own proportions, and the
+    # order the reader trusts its evidence in. The reader used to ask the entry's tags whether a
+    # series was a strip, and every strip that no tag mentions opened in the paged reader. The rule
+    # is pure - no Android import - so it can be asserted here rather than only on a device. The
+    # translation gate it consults is pure too, and is linked alongside it.
+    if [ "$NAME" = "AutoWebtoonPolicyHarness" ]; then
+        SOURCES=(
+            "$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/ui/reader/viewer/AutoWebtoonPolicy.kt"
+            "$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/ui/reader/viewer/ReaderTranslationPolicy.kt"
+        )
+    fi
+    # Issue #171: the webp encoder has to keep the API 30 constant out of the code path that runs
+    # on older releases, where naming it raises a NoSuchFieldError - an Error, not an Exception.
+    # The offline Bitmap stub raises the same error, so the branch can be asserted here.
+    if [ "$NAME" = "WebpEncoderHarness" ]; then
+        SOURCES=(
+            "$REPO_ROOT/core/common/src/main/kotlin/tachiyomi/core/common/util/system/WebpEncoder.kt"
+            "$REPO_ROOT/scripts/kotlinc-check/stubs/android/graphics/GraphicsStub.kt"
+            "$REPO_ROOT/scripts/kotlinc-check/stubs/android/os/Build.kt"
+            "$REPO_ROOT/scripts/kotlinc-check/stubs/androidx/annotation/RequiresApi.kt"
+        )
+    fi
+    # Local EPUB chapter ordering is pure metadata policy; production supplies natural comparison.
+    if [ "$NAME" = "LocalChapterSortHarness" ]; then
+        SOURCES=("$REPO_ROOT/source-local/src/commonMain/kotlin/tachiyomi/source/local/metadata/LocalChapterSort.kt")
+    fi
+    # Per-manga backup flags are rebound to the restored database id through one pure seam.
+    if [ "$NAME" = "PerMangaSettingsHarness" ]; then
+        SOURCES=("$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/data/backup/restore/restorers/PerMangaSettingsRestorer.kt")
+    fi
+    # Local download deletion resolves the path stored in the chapter, not only a title-derived one.
+    if [ "$NAME" = "LocalChapterDirHarness" ]; then
+        SOURCES=("$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/data/download/LocalChapterDirNames.kt")
+    fi
+    # EH favorite slots map onto top-level categories only, never their nested children.
+    if [ "$NAME" = "FavoriteCategoryPolicyHarness" ]; then
+        SOURCES=(
+            "$REPO_ROOT/app/src/main/java/exh/favorites/FavoriteCategoryPolicy.kt"
+            "$REPO_ROOT/domain/src/main/java/tachiyomi/domain/category/model/Category.kt"
+        )
+    fi
+    # The Cloudflare popup keeps unresolved page content hidden; only the captcha is shown.
+    if [ "$NAME" = "CloudflareChallengePopupPolicyHarness" ]; then
+        SOURCES=("$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/ui/webview/CloudflareChallengePopupPolicy.kt")
+    fi
+    # Issue #185: the policy that decides when a challenge opens a popup, when a host that was
+    # just challenged is left alone, and when the challenge page solves itself. The registry is
+    # pure apart from OkHttp's URL parser, so the real code runs here.
+    if [ "$NAME" = "CloudflareChallengeHarness" ]; then
+        SOURCES=(
+            "$REPO_ROOT/core/common/src/main/kotlin/eu/kanade/tachiyomi/network/interceptor/CloudflareChallenge.kt"
+            "$REPO_ROOT/core/common/src/main/kotlin/eu/kanade/tachiyomi/network/interceptor/CloudflareChallengeThrottle.kt"
+            "$REPO_ROOT/core/common/src/main/kotlin/eu/kanade/tachiyomi/network/interceptor/CloudflareChallengePageSignal.kt"
+            "$REPO_ROOT/core/common/src/main/kotlin/eu/kanade/tachiyomi/network/interceptor/CloudflareWidgetBounds.kt"
+        )
+    fi
+    # Issues #121/#181: a challenged request reuses a clearance another request stored instead of
+    # deleting it and opening a second challenge for the same site. Pure string and policy code.
+    if [ "$NAME" = "CloudflareClearanceHarness" ]; then
+        SOURCES=(
+            "$REPO_ROOT/core/common/src/main/kotlin/eu/kanade/tachiyomi/network/interceptor/CloudflareClearance.kt"
+            "$REPO_ROOT/core/common/src/main/kotlin/eu/kanade/tachiyomi/network/interceptor/CloudflareChallenge.kt"
+            "$REPO_ROOT/core/common/src/main/kotlin/eu/kanade/tachiyomi/network/interceptor/CloudflareChallengeThrottle.kt"
+            "$REPO_ROOT/core/common/src/main/kotlin/eu/kanade/tachiyomi/network/interceptor/CloudflareChallengePageSignal.kt"
+            "$REPO_ROOT/core/common/src/main/kotlin/eu/kanade/tachiyomi/network/interceptor/CloudflareWidgetBounds.kt"
+        )
+    fi
+    # Issue #73: the Google Drive OAuth redirect a build asks for, and the scheme the manifest
+    # answers on. The build logic is plain Kotlin with no Gradle types, so the real file runs here.
+    if [ "$NAME" = "GoogleDriveOAuthHarness" ]; then
+        SOURCES=(
+            "$REPO_ROOT/buildSrc/src/main/kotlin/mihon/buildlogic/GoogleDriveOAuth.kt"
+        )
+    fi
+    # E-Hentai profile recreation removes both current and legacy app-owned names.
+    if [ "$NAME" = "EHProfileNameHarness" ]; then
+        SOURCES=("$REPO_ROOT/app/src/main/java/exh/uconfig/EHProfileName.kt")
+    fi
+    # EhTagTranslation Markdown parsing is pure and feeds the display-only tag translation store.
+    if [ "$NAME" = "EhTagTranslationHarness" ]; then
+        SOURCES=("$REPO_ROOT/app/src/main/java/exh/eh/EhTagTranslationParser.kt")
     fi
 
     # The OPF metadata harness drives the real pull parser — kxml2, the library Android ships
@@ -126,6 +225,35 @@ for MAIN in "$HARNESS_DIR"/*Harness.kt; do
     if [ "$NAME" = "DecodeQueueHarness" ]; then
         SOURCES+=("$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/ui/reader/viewer/webgpu/PriorityDecodeQueue.kt")
     fi
+    # Continuous render demand must not restart its linked-page navigation for every relative index.
+    if [ "$NAME" = "ContinuousPageFetchHarness" ]; then
+        SOURCES+=("$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/ui/reader/viewer/webgpu/RelativePageWalk.kt")
+    fi
+    # Issues #144/#150: execute the real paged WebGPU tap and chapter-edge navigation path.
+    if [ "$NAME" = "WebGpuTapNavigationHarness" ]; then
+        SOURCES=(
+            "$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/ui/reader/viewer/ViewerNavigation.kt"
+            "$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/ui/reader/viewer/ViewerNavigationDirection.kt"
+            "$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/ui/reader/viewer/navigation/LNavigation.kt"
+            "$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/ui/reader/viewer/navigation/RightAndLeftNavigation.kt"
+            "$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/util/lang/RectFExtensions.kt"
+        )
+        while IFS= read -r f; do SOURCES+=("$f"); done < <(
+            find "$REPO_ROOT/scripts/kotlinc-check/harness/issue144" -name '*.kt' 2>/dev/null | sort -u
+        )
+    fi
+    # Issue #142: execute the real continuous-viewer chapter-progress path on a plain JVM.
+    if [ "$NAME" = "ContinuousChapterProgressHarness" ]; then
+        SOURCES=(
+            "$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/ui/reader/viewer/webgpu/upstream/WebGpuViewerContinuous.kt"
+            "$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/ui/reader/viewer/webgpu/WebGpuContinuousProgress.kt"
+            "$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/ui/reader/viewer/webgpu/WebGpuPageEntrySetting.kt"
+            "$REPO_ROOT/external/webgpuviewer-houri/library/src/main/java/ca/mpreg/webgpuviewer/viewer/PageEntryMotion.kt"
+        )
+        while IFS= read -r f; do SOURCES+=("$f"); done < <(
+            find "$REPO_ROOT/scripts/kotlinc-check/harness/issue142" -name '*.kt' 2>/dev/null | sort -u
+        )
+    fi
     # Corrupt cached pages get one source requery, and split pages must evict both cache keys.
     if [ "$NAME" = "SourceRequeryHarness" ]; then
         SOURCES+=("$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/ui/reader/loader/SourceRequeryPolicy.kt")
@@ -141,6 +269,19 @@ for MAIN in "$HARNESS_DIR"/*Harness.kt; do
     if [ "$NAME" = "TileCachePolicyHarness" ]; then
         SOURCES+=("$REPO_ROOT/external/webgpuviewer-houri/library/src/main/java/ca/mpreg/webgpuviewer/renderer/TileCachePolicy.kt")
     fi
+    # Cache-free quality and the continuous pass/pipeline attachment contract are pure policies.
+    if [ "$NAME" = "ImageMipPolicyHarness" ]; then
+        SOURCES+=("$REPO_ROOT/external/webgpuviewer-houri/library/src/main/java/ca/mpreg/webgpuviewer/renderer/ImageMipPolicy.kt")
+    fi
+    if [ "$NAME" = "ContinuousRenderPassHarness" ]; then
+        SOURCES+=("$REPO_ROOT/external/webgpuviewer-houri/library/src/main/java/ca/mpreg/webgpuviewer/viewer/ContinuousRenderPassPolicy.kt")
+    fi
+    # Fine-grained resume anchors, final-save coalescing and continuous zoom policy.
+    if [ "$NAME" = "WebGpuRestoreHarness" ]; then
+        SOURCES+=("$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/ui/reader/viewer/webgpu/WebGpuRestorePolicy.kt")
+        SOURCES+=("$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/ui/reader/viewer/webgpu/ReadingPositionSaveGate.kt")
+        SOURCES+=("$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/ui/reader/viewer/webgpu/WebGpuContinuousPolicy.kt")
+    fi
     # The shared scalar-filter base packs the same leading floats and zero padding as its four callers.
     if [ "$NAME" = "FilterUniform16Harness" ]; then
         SOURCES+=("$REPO_ROOT/external/webgpuviewer-houri/library/src/main/java/ca/mpreg/webgpuviewer/filter/FilterUniform16Packing.kt")
@@ -153,6 +294,10 @@ for MAIN in "$HARNESS_DIR"/*Harness.kt; do
     # The continuous page walk must wait at an unmeasured page instead of skipping through chapters.
     if [ "$NAME" = "ContinuousPageWalkHarness" ] || [ "$NAME" = "ContinuousAnchorHarness" ]; then
         SOURCES+=("$REPO_ROOT/external/webgpuviewer-houri/library/src/main/java/ca/mpreg/webgpuviewer/viewer/ContinuousPageWalk.kt")
+    fi
+    # Mixed cached/fast continuous pages must share one exact boundary at fractional camera positions.
+    if [ "$NAME" = "ContinuousPageSeamHarness" ]; then
+        SOURCES+=("$REPO_ROOT/external/webgpuviewer-houri/library/src/main/java/ca/mpreg/webgpuviewer/viewer/ContinuousPageGeometry.kt")
     fi
     # Loading progress is live content: hold-until-final may hold fast frames, never loading updates.
     if [ "$NAME" = "HoldUntilFinalHarness" ]; then
@@ -187,6 +332,18 @@ for MAIN in "$HARNESS_DIR"/*Harness.kt; do
              -name 'TocEntry.kt' -o -name 'TextSearchHit.kt' \
         2>/dev/null | sort -u
     )
+    if [ "$NAME" = "DownloadSourceDirAssignmentHarness" ]; then
+        SOURCES=("$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/data/download/DownloadSourceDirAssignment.kt")
+    fi
+    if [ "$NAME" = "DownloadChapterDirSelectionHarness" ]; then
+        SOURCES+=("$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/data/download/DownloadChapterDirSelection.kt")
+    fi
+    if [ "$NAME" = "NovelTouchDispatchHarness" ]; then
+        SOURCES+=("$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/ui/reader/viewer/novel/NovelTouchDispatch.kt")
+    fi
+    if [ "$NAME" = "SequelPrequelLibraryMatchingHarness" ]; then
+        SOURCES+=("$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/ui/manga/SequelPrequelLibraryMatching.kt")
+    fi
     SOURCES+=("$MAIN")
 
     # The MTL spine harness compiles the mtl.* spine and needs kotlinx-coroutines on both
@@ -201,6 +358,7 @@ for MAIN in "$HARNESS_DIR"/*Harness.kt; do
         while IFS= read -r f; do SOURCES+=("$f"); done < <(
             find "$REPO_ROOT/mtl-spine/src/main/kotlin/mtl" -name '*.kt' -not -path '*/provider/*' 2>/dev/null | sort -u
             find "$REPO_ROOT/scripts/kotlinc-check/stubs/android/graphics" -name '*.kt' 2>/dev/null
+            echo "$REPO_ROOT/scripts/kotlinc-check/stubs/android/os/Build.kt"
         )
         MTL_CP=":$COROUTINES"
     fi
@@ -211,12 +369,34 @@ for MAIN in "$HARNESS_DIR"/*Harness.kt; do
     # native/** is excluded (JNI, Bitmap, probe), as are the store/sched files that need Android
     # types; those are covered by check.sh.
     UPSCALE_CP=""
-    if [ "$NAME" = "UpscaleSpineHarness" ]; then
+    if [ "$NAME" = "UpscaleSpineHarness" ] || [ "$NAME" = "UpscaleContinuousPathHarness" ]; then
         while IFS= read -r f; do SOURCES+=("$f"); done < <(
             find "$REPO_ROOT/upscale/src/main/kotlin/upscale/core" \
                  "$REPO_ROOT/upscale/src/main/kotlin/upscale/identity" \
                  "$REPO_ROOT/upscale/src/main/kotlin/upscale/policy" \
                  "$REPO_ROOT/upscale/src/main/kotlin/upscale/status" \
+                 -name '*.kt' 2>/dev/null | sort -u
+        )
+        UPSCALE_CP=":$COROUTINES"
+    fi
+    # Download-time upscaling drives the real controller and disk cache. Only the Android/native
+    # boundaries are stubbed; the cache-first decision and its ReaderKind.DOWNLOAD bypass stay real.
+    if [ "$NAME" = "UpscaleDownloadCacheHarness" ]; then
+        SOURCES=(
+            "$REPO_ROOT/upscale/src/main/kotlin/upscale/UpscaleController.kt"
+            "$REPO_ROOT/upscale/src/main/kotlin/upscale/UpscaleConfigSource.kt"
+            "$REPO_ROOT/upscale/src/main/kotlin/upscale/sched/PrefetchScheduler.kt"
+            "$REPO_ROOT/upscale/src/main/kotlin/upscale/store/UpscalePageCache.kt"
+            "$REPO_ROOT/scripts/kotlinc-check/stubs/logcat/LogPriority.kt"
+            "$REPO_ROOT/scripts/kotlinc-check/stubs/tachiyomi/core/common/util/system/LogcatStub.kt"
+            "$REPO_ROOT/scripts/kotlinc-check/stubs/tachiyomi/core/common/util/system/ImageUtilStub.kt"
+        )
+        while IFS= read -r f; do SOURCES+=("$f"); done < <(
+            find "$REPO_ROOT/upscale/src/main/kotlin/upscale/core" \
+                 "$REPO_ROOT/upscale/src/main/kotlin/upscale/identity" \
+                 "$REPO_ROOT/upscale/src/main/kotlin/upscale/policy" \
+                 "$REPO_ROOT/upscale/src/main/kotlin/upscale/status" \
+                 "$REPO_ROOT/scripts/kotlinc-check/harness/upscaledownload" \
                  -name '*.kt' 2>/dev/null | sort -u
         )
         UPSCALE_CP=":$COROUTINES"
@@ -241,6 +421,11 @@ for MAIN in "$HARNESS_DIR"/*Harness.kt; do
             SOURCES+=("$WEBGPU_DIR/WebGpuPageSwapPolicy.kt") ;;
         StuckLadderHarness)
             SOURCES+=("$WEBGPU_DIR/WebGpuStuckLadder.kt") ;;
+        StreamOwnershipHarness)
+            # Who owns a page while it is decoded: the streaming decode keeps it while it makes
+            # progress, and hands it to the whole-file decode when it stops. Pure, so the real
+            # rule runs here rather than a copy of it.
+            SOURCES+=("$WEBGPU_DIR/HyoukanWebGpuStreamOwnership.kt") ;;
         PageLivenessHarness)
             SOURCES+=("$WEBGPU_DIR/WebGpuStuckLadder.kt" "$WEBGPU_DIR/RecoveredPageAction.kt") ;;
         SpreadMathHarness)
@@ -314,6 +499,30 @@ for MAIN in "$HARNESS_DIR"/*Harness.kt; do
             SOURCES+=("$REPO_ROOT/scripts/kotlinc-check/stubs/logcat/LogPriority.kt")
             SOURCES+=("$REPO_ROOT/scripts/kotlinc-check/stubs/tachiyomi/core/common/util/system/LogcatStub.kt")
             SOURCES+=("$REPO_ROOT/scripts/kotlinc-check/stubs/exh/log/XLogStub.kt") ;;
+        MangaChapterVisibilityHarness)
+            # Issue #153: execute the real details-screen visibility helper and domain merge /
+            # blacklist rules against the legacy and fixed initial-snapshot simulations. Manga and
+            # Chapter are linked too, so this is not a reimplementation of their priority fields.
+            SOURCES=(
+                "$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/ui/manga/MangaChapterVisibility.kt"
+                "$REPO_ROOT/domain/src/main/java/tachiyomi/domain/chapter/service/ChapterBlacklist.kt"
+                "$REPO_ROOT/domain/src/main/java/tachiyomi/domain/chapter/service/ChapterVisibility.kt"
+                "$REPO_ROOT/domain/src/main/java/tachiyomi/domain/chapter/model/Chapter.kt"
+                "$REPO_ROOT/domain/src/main/java/tachiyomi/domain/chapter/model/BookmarkColor.kt"
+                "$REPO_ROOT/domain/src/main/java/tachiyomi/domain/manga/model/Manga.kt"
+                "$REPO_ROOT/domain/src/main/java/tachiyomi/domain/manga/model/CustomMangaInfo.kt"
+                "$REPO_ROOT/domain/src/main/java/tachiyomi/domain/manga/model/CustomMangaInfoLookup.kt"
+                "$REPO_ROOT/core/common/src/main/kotlin/mihon/core/common/extensions/JsonObject.kt"
+                "$REPO_ROOT/core/common/src/main/kotlin/tachiyomi/core/common/preference/TriState.kt"
+                "$REPO_ROOT/source-api/src/commonMain/kotlin/eu/kanade/tachiyomi/source/model/UpdateStrategy.kt"
+                "$REPO_ROOT/source-api/src/commonMain/kotlin/eu/kanade/tachiyomi/source/model/EntryType.kt"
+                "$REPO_ROOT/source-api/src/commonMain/kotlin/eu/kanade/tachiyomi/source/model/SManga.kt"
+                "$REPO_ROOT/source-api/src/commonMain/kotlin/eu/kanade/tachiyomi/source/model/SMangaImpl.kt"
+                "$REPO_ROOT/source-api/src/commonMain/kotlin/eu/kanade/tachiyomi/source/model/SChapter.kt"
+                "$REPO_ROOT/source-api/src/commonMain/kotlin/eu/kanade/tachiyomi/source/model/SChapterImpl.kt"
+                "$REPO_ROOT/scripts/kotlinc-check/stubs/android/annotation/SuppressLint.kt"
+                "$REPO_ROOT/scripts/kotlinc-check/stubs/androidx/compose/runtime/Immutable.kt"
+            ) ;;
         BlacklistRoundTripHarness)
             # Issue #68: the blacklist column's encoding must round-trip keys that carry free
             # text (scanlator names, embedded urls). Links the real domain key/matcher/visibility
@@ -329,11 +538,66 @@ for MAIN in "$HARNESS_DIR"/*Harness.kt; do
             SOURCES+=("$REPO_ROOT/scripts/kotlinc-check/stubs/app/cash/sqldelight/ColumnAdapter.kt") ;;
     esac
 
+    # KMK --> Stable per-page bookmark identity, normalization, resume and backup key mapping.
+    if [ "$NAME" = "PageBookmarkHarness" ]; then
+        SOURCES=(
+            "$REPO_ROOT/domain/src/main/java/tachiyomi/domain/pagebookmark/model/PageBookmark.kt"
+            "$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/data/backup/models/BackupPageBookmark.kt"
+            "$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/data/backup/models/PageBookmarkBackupMapping.kt"
+            "$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/ui/reader/model/PageBookmarkSelection.kt"
+            "$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/ui/reader/model/ReaderPage.kt"
+            "$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/ui/reader/model/InsertPage.kt"
+            "$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/ui/reader/model/ReaderItem.kt"
+            "$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/ui/reader/model/DownloadStream.kt"
+            "$REPO_ROOT/source-api/src/commonMain/kotlin/eu/kanade/tachiyomi/source/model/Page.kt"
+            "$REPO_ROOT/source-api/src/commonMain/kotlin/eu/kanade/tachiyomi/source/text/TextPage.kt"
+            "$REPO_ROOT/core/common/src/main/kotlin/eu/kanade/tachiyomi/network/ProgressListener.kt"
+            "$REPO_ROOT/scripts/kotlinc-check/stubs/android/net/Uri.kt"
+            "$REPO_ROOT/scripts/kotlinc-check/harness/pagebookmark/eu/kanade/tachiyomi/ui/reader/model/ReaderChapter.kt"
+        )
+    fi
+    # KMK <--
+
+    # KMK --> Real StorageOverview policy checks (no Android / download provider dependencies).
+    if [ "$NAME" = "StorageOverviewHarness" ]; then
+        SOURCES+=("$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/ui/storage/StorageOverview.kt")
+        SOURCES+=("$REPO_ROOT/domain/src/main/java/tachiyomi/domain/manga/model/Manga.kt")
+        SOURCES+=("$REPO_ROOT/domain/src/main/java/tachiyomi/domain/manga/model/CustomMangaInfo.kt")
+        SOURCES+=("$REPO_ROOT/domain/src/main/java/tachiyomi/domain/manga/model/CustomMangaInfoLookup.kt")
+        SOURCES+=("$REPO_ROOT/domain/src/main/java/tachiyomi/domain/category/model/Category.kt")
+        SOURCES+=("$REPO_ROOT/domain/src/main/java/tachiyomi/domain/category/model/CategoryType.kt")
+        SOURCES+=("$REPO_ROOT/core/common/src/main/kotlin/mihon/core/common/extensions/JsonObject.kt")
+        SOURCES+=("$REPO_ROOT/core/common/src/main/kotlin/tachiyomi/core/common/preference/TriState.kt")
+        SOURCES+=("$REPO_ROOT/source-api/src/commonMain/kotlin/eu/kanade/tachiyomi/source/model/UpdateStrategy.kt")
+        SOURCES+=("$REPO_ROOT/source-api/src/commonMain/kotlin/eu/kanade/tachiyomi/source/model/EntryType.kt")
+        SOURCES+=("$REPO_ROOT/source-api/src/commonMain/kotlin/eu/kanade/tachiyomi/source/model/SManga.kt")
+        SOURCES+=("$REPO_ROOT/source-api/src/commonMain/kotlin/eu/kanade/tachiyomi/source/model/SMangaImpl.kt")
+        SOURCES+=("$REPO_ROOT/source-api/src/commonMain/kotlin/eu/kanade/tachiyomi/source/model/SChapter.kt")
+        SOURCES+=("$REPO_ROOT/source-api/src/commonMain/kotlin/eu/kanade/tachiyomi/source/model/SChapterImpl.kt")
+        SOURCES+=("$REPO_ROOT/scripts/kotlinc-check/stubs/com/hippo/unifile/UniFile.kt")
+        SOURCES+=("$REPO_ROOT/scripts/kotlinc-check/stubs/android/annotation/SuppressLint.kt")
+        SOURCES+=("$REPO_ROOT/scripts/kotlinc-check/stubs/android/net/Uri.kt")
+        SOURCES+=("$REPO_ROOT/scripts/kotlinc-check/stubs/androidx/compose/runtime/Immutable.kt")
+    fi
+    # KMK <--
+
     # Issue-specific pure-JVM checks link the same production files the app uses. Their small
     # dependency additions stay scoped to the harness that needs them instead of raising the cost
     # of every other one-second check.
     FEATURE_CP=""
-    if [ "$NAME" = "LibraryUpdateHarness" ]; then
+    SERIALIZATION_CP=""
+    if [ "$NAME" = "StorageOverviewHarness" ] || [ "$NAME" = "MangaChapterVisibilityHarness" ]; then
+        FEATURE_CP=":$COROUTINES:$(find_jar org.jetbrains.kotlinx kotlinx-serialization-json-jvm):$(find_jar org.jetbrains.kotlinx kotlinx-serialization-core-jvm)"
+    fi
+    if [ "$NAME" = "PageBookmarkHarness" ]; then
+        FEATURE_CP=":$COROUTINES:$(find_jar org.jetbrains.kotlinx kotlinx-serialization-core-jvm):$(find_jar org.jetbrains.kotlinx kotlinx-serialization-protobuf-jvm)"
+    fi
+    if [ "$NAME" = "LibraryUpdateHarness" ] || [ "$NAME" = "SyncWorkHarness" ] || [ "$NAME" = "ContinuousChapterProgressHarness" ]; then
+        FEATURE_CP=":$COROUTINES"
+    fi
+    # The continuous-window regression drives the real callback-lifetime adapter with coroutines.
+    if [ "$NAME" = "DocumentHarness" ]; then
+        SOURCES+=("$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/ui/reader/viewer/novel/NovelWindowGrowth.kt")
         FEATURE_CP=":$COROUTINES"
     fi
     if [ "$NAME" = "NovelPluginHarness" ]; then
@@ -352,8 +616,67 @@ for MAIN in "$HARNESS_DIR"/*Harness.kt; do
         SOURCES+=("$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/data/track/mangabaka/MangaBakaSearchRequest.kt")
         FEATURE_CP=":$(find_jar com.squareup.okhttp3 okhttp-jvm):$(find_jar com.squareup.okio okio-jvm)"
     fi
+    # Issue #185: the Cloudflare challenge registry parses the challenged URL with OkHttp and
+    # parks requests on a coroutine deferred, so it needs both on the compile classpath.
+    if [ "$NAME" = "CloudflareChallengeHarness" ] || [ "$NAME" = "CloudflareClearanceHarness" ]; then
+        FEATURE_CP=":$COROUTINES:$(find_jar com.squareup.okhttp3 okhttp-jvm):$(find_jar com.squareup.okio okio-jvm)"
+    fi
     if [ "$NAME" = "LogFilePolicyHarness" ]; then
         SOURCES+=("$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/crash/CrashLogFilePolicy.kt")
+    fi
+    if [ "$NAME" = "CrashDiagnosticsHarness" ]; then
+        SOURCES+=("$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/crash/CrashDeviceDiagnostics.kt")
+    fi
+    # Issue #171: the model-set policy that decides which files the app installs. The manifest
+    # contract and the policy are separate files with no Android import, so the real rule runs
+    # here; @Serializable only needs the annotation on the compile classpath.
+    if [ "$NAME" = "EngineModelSetHarness" ]; then
+        SOURCES=(
+            "$REPO_ROOT/yakuyomi-engine/src/main/kotlin/exh/yakuyomi/RemoteModel.kt"
+            "$REPO_ROOT/yakuyomi-engine/src/main/kotlin/exh/yakuyomi/EngineModelSet.kt"
+        )
+        FEATURE_CP=":$COROUTINES:$(find_jar org.jetbrains.kotlinx kotlinx-serialization-core-jvm)"
+    fi
+    if [ "$NAME" = "SpreadLifecycleHarness" ]; then
+        SOURCES+=("$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/ui/reader/viewer/webgpu/WebGpuSpreadLifecycle.kt")
+    fi
+    # Issue #167: the policy that decides which decoder measures a cover. The platform has no
+    # JXL or JP2 decoder, and none for AVIF or HEIF below the API levels that added them, so a
+    # cover in one of those formats used to render with no ratio and no colours. The policy is
+    # pure - no Android import - and the format enum comes from the offline ImageUtil stub.
+    if [ "$NAME" = "CoverDecodePolicyHarness" ]; then
+        SOURCES=(
+            "$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/data/coil/CoverDecodePolicy.kt"
+            "$REPO_ROOT/scripts/kotlinc-check/stubs/tachiyomi/core/common/util/system/ImageUtilStub.kt"
+        )
+    fi
+    if [ "$NAME" = "CustomCoverBackupHarness" ]; then
+        SOURCES+=("$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/data/backup/create/creators/CustomCoverBackup.kt")
+    fi
+    # Issue #129: the backup write that died asking the heap for one array the size of the whole
+    # library. Links the real framing (BackupStreamWrite), the real bounded-ordered entry stream
+    # (BackupEntryStream) and - crucially - the real reader (BackupReader), so the bytes the writer
+    # frames are walked by the code that reads backups on the device. No serialization plugin is
+    # needed: the harness supplies the encoded payloads itself and asserts the framing, which is
+    # the part that had to change.
+    if [ "$NAME" = "BackupStreamWriteHarness" ]; then
+        SOURCES=(
+            "$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/data/backup/create/BackupStreamWrite.kt"
+            "$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/data/backup/create/BackupEntryStream.kt"
+            "$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/data/backup/create/BackupOutputCleanup.kt"
+            "$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/data/backup/BackupReader.kt"
+            # BackupReader's decode of an entry and of the metadata goes through the generated
+            # serializers, which need the domain model tree and the serialization plugin. The stub
+            # carries the field numbers the reader walks so its framing and ceilings run here; the
+            # Gradle test against the real models is the seam for the encode/decode half. It lives
+            # beside the harness rather than in ../stubs so `check.sh` - which compiles every stub
+            # against whatever file it is pointed at - does not resolve the real backup models to
+            # this one.
+            "$HARNESS_DIR/BackupModelStub.kt"
+        )
+        # runBlocking/yield drive the bounded entry stream, so the coroutines jar rides along: it is
+        # needed on the compile classpath for the suspend signatures and on the runtime one.
+        SERIALIZATION_CP=":$(find_jar org.jetbrains.kotlinx kotlinx-serialization-core-jvm):$(find_jar org.jetbrains.kotlinx kotlinx-serialization-protobuf-jvm):$(find_jar com.squareup.okio okio-jvm):$COROUTINES"
     fi
     if [ "$NAME" = "ImportCoverHarness" ]; then
         SOURCES+=("$REPO_ROOT/app/src/main/java/mihon/feature/libraryimport/domain/ImportCoverEnrichment.kt")
@@ -386,6 +709,36 @@ for MAIN in "$HARNESS_DIR"/*Harness.kt; do
         RUN_CP=":$JSON_JAR:$CORE_JAR"
     fi
 
+    # The upscale manifest harness reads the real app/src/main/assets/upscale_models.json through
+    # the JSON tree API and compiles the real spec type (UpscaleModels.kt) to assert the padding /
+    # border-crop contract. No generated serializers are involved, so only the runtime jars ride.
+    UPSCALE_MODEL_CP=""
+    if [ "$NAME" = "UpscaleManifestHarness" ]; then
+        JSON_JAR=$(find_jar org.jetbrains.kotlinx kotlinx-serialization-json-jvm)
+        CORE_JAR=$(find_jar org.jetbrains.kotlinx kotlinx-serialization-core-jvm)
+        SOURCES+=("$REPO_ROOT/upscale/src/main/kotlin/upscale/model/UpscaleModels.kt")
+        UPSCALE_MODEL_CP=":$JSON_JAR:$CORE_JAR"
+    fi
+
+    # The serialization compiler plugin. Only this harness needs it: the backup reader decodes an
+    # entry through the generated serializer, so the stub model classes it links against need the
+    # plugin to produce one. Everything else here compiles against the runtime jars alone.
+    # The plugin is version-locked to the compiler: the Gradle cache carries 2.3.21 and 2.4.10 for
+    # it but 2.4.20 for the compiler, and a mismatched pair fails inside codegen with an opaque
+    # "unable to transform declaration". So the pinned compiler comes out of the same collection.
+    PLUGIN_ARGS=()
+    if [ "$NAME" = "BackupStreamWriteHarness" ]; then
+        PLUGIN_VERSION="2.4.10"
+        PLUGIN=$(find "$CACHE/org.jetbrains.kotlin/kotlin-serialization-compiler-plugin-embeddable/$PLUGIN_VERSION" \
+            -name '*.jar' 2>/dev/null | grep -vE -- '-(sources|javadoc)\.jar$' | sort -V | tail -1)
+        [ -n "$PLUGIN" ] || die "serialization compiler plugin $PLUGIN_VERSION is not in the Gradle cache"
+        PINNED_COMPILER=$(find "$CACHE/org.jetbrains.kotlin/kotlin-compiler-embeddable/$PLUGIN_VERSION" \
+            -name '*.jar' 2>/dev/null | grep -vE -- '-(sources|javadoc)\.jar$' | sort -V | tail -1)
+        [ -n "$PINNED_COMPILER" ] || die "kotlin-compiler-embeddable $PLUGIN_VERSION is not in the Gradle cache"
+        PLUGIN_ARGS=(-Xplugin="$PLUGIN")
+        COMPILER_CP="$PINNED_COMPILER:$STDLIB:$REFLECT:$COROUTINES:$ANNOTATIONS"
+    fi
+
     # The in-app updater's version math: the real interactor plus the model and service interface
     # it is built from. Metro's @Inject marker is compile-only (annotations are erased), and
     # runBlocking drives the suspend entry point. This is the code that decides whether a stable
@@ -400,11 +753,19 @@ for MAIN in "$HARNESS_DIR"/*Harness.kt; do
     fi
 
     OUT=$(mktemp -d)
+    if [ "$NAME" = "WebGpuTapNavigationHarness" ]; then
+        python3 "$REPO_ROOT/scripts/kotlinc-check/harness/issue144/prepare_webgpu_tap_path.py" \
+            "$REPO_ROOT/app/src/main/java/eu/kanade/tachiyomi/ui/reader/viewer/webgpu/upstream/WebGpuViewer.kt" \
+            "$OUT/WebGpuTapPath.kt" || die "could not extract the real WebGPU tap path"
+        SOURCES+=("$OUT/WebGpuTapPath.kt")
+    fi
     echo "== $NAME =="
     # A hard compile error must fail the run, not fall through to "class not found".
     # Annotations on the compile classpath: kotlinc 2.4 codegen emits nullability annotations.
+    # -jvm-target 17 is the project's target; the cached jars are built for JVM 11+ and the
+    # compiler's default (1.8) refuses to inline them.
     if ! java -cp "$COMPILER_CP" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler \
-            -no-stdlib -nowarn -cp "$STDLIB:$ANNOTATIONS$KXML_CP$MTL_CP$UPSCALE_CP$BLACKLIST_CP$RELEASE_CP$FEATURE_CP" -d "$OUT/classes" "${SOURCES[@]}" "${OPF_SOURCES[@]}" "$MAIN" 2>&1 \
+            -no-stdlib -nowarn -jvm-target 17 "${PLUGIN_ARGS[@]}" -cp "$STDLIB:$ANNOTATIONS$KXML_CP$MTL_CP$UPSCALE_CP$BLACKLIST_CP$RELEASE_CP$FEATURE_CP$SERIALIZATION_CP$UPSCALE_MODEL_CP" -d "$OUT/classes" "${SOURCES[@]}" "${OPF_SOURCES[@]}" "$MAIN" 2>&1 \
             | grep -E 'error:' | grep -vE 'unresolved reference'; then
         :
     else
@@ -415,7 +776,7 @@ for MAIN in "$HARNESS_DIR"/*Harness.kt; do
     fi
 
     # Kotlin file-facade class for a top-level main() is the file name plus "Kt".
-    if java -cp "$OUT/classes:$STDLIB:$ANNOTATIONS$KXML_CP$MTL_CP$UPSCALE_CP$RUN_CP$RELEASE_CP$FEATURE_CP" "${NAME}Kt" 2> "$OUT/run.err"; then
+    if java -cp "$OUT/classes:$STDLIB:$ANNOTATIONS$KXML_CP$MTL_CP$UPSCALE_CP$RUN_CP$RELEASE_CP$FEATURE_CP$SERIALIZATION_CP$UPSCALE_MODEL_CP" "${NAME}Kt" 2> "$OUT/run.err"; then
         RAN=$((RAN + 1))
     else
         # A runtime crash must name the crash: everything above succeeds and passes silently

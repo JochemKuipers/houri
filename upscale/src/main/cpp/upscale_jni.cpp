@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdint>
 #include <new>
+#include <sys/resource.h>
 #include <vector>
 #include "gpu.h"
 #include "net.h"
@@ -21,7 +22,7 @@ struct UpscaleSession {
     ncnn::Net net;
     int nativeScale = 2;
     int inputOrder = 0; // 0 = RGB, 1 = BGR
-    int outputOrder = 1; // NCNN super-resolution weights commonly emit BGR.
+    int outputOrder = 0; // The caller declares the model's convention; both sides must agree.
     int inputIndex = 0;
     int outputIndex = 0;
 #if NCNN_VULKAN
@@ -32,6 +33,20 @@ struct UpscaleSession {
 int clampInt(int value, int minValue, int maxValue) {
     return std::max(minValue, std::min(maxValue, value));
 }
+
+// Native inference is background work. Lower the calling worker's priority for the duration of
+// the JNI call (its NCNN workers inherit it), then restore the coroutine thread for its next task.
+class ScopedInferencePriority {
+public:
+    ScopedInferencePriority() : previous(getpriority(PRIO_PROCESS, 0)) {
+        setpriority(PRIO_PROCESS, 0, 10);
+    }
+    ~ScopedInferencePriority() {
+        setpriority(PRIO_PROCESS, 0, previous);
+    }
+private:
+    int previous;
+};
 
 unsigned char toByte(float value) {
     // The selected NCNN models emit normalized RGB/BGR. Accept an already
@@ -286,6 +301,7 @@ Java_upscale_native_NcnnUpscaler_nativeProcess(
     // `handle == 0` guard is not atomic with this call (close() can run from another thread on a
     // model-status change), so re-check here instead of dereferencing the sentinel.
     if (handle == 0) return -10;
+    ScopedInferencePriority inferencePriority;
     auto* session = reinterpret_cast<UpscaleSession*>(handle);
     if (session == nullptr || inputPixels == nullptr || outputPixels == nullptr) return -1;
     if (width <= 0 || height <= 0 || targetWidth <= 0 || targetHeight <= 0) return -2;
@@ -320,9 +336,19 @@ Java_upscale_native_NcnnUpscaler_nativeProcess(
                 input.data(), width, height, x0, y0, coreWidth, coreHeight,
                 safePadding, session->inputOrder, tile);
             ncnn::Extractor extractor = session->net.create_extractor();
-            if (extractor.input(session->inputIndex, tile) != 0) return -7;
+            if (extractor.input(session->inputIndex, tile) != 0) {
+                __android_log_print(ANDROID_LOG_WARN, kTag,
+                    "extractor.input rejected tile at (%d,%d %dx%d) of %dx%d source (scale=%d)",
+                    x0, y0, coreWidth, coreHeight, width, height, session->nativeScale);
+                return -7;
+            }
             ncnn::Mat output;
-            if (extractor.extract(session->outputIndex, output) != 0 || output.empty()) return -8;
+            if (extractor.extract(session->outputIndex, output) != 0 || output.empty()) {
+                __android_log_print(ANDROID_LOG_WARN, kTag,
+                    "extract failed or empty output for tile at (%d,%d %dx%d) of %dx%d source (scale=%d)",
+                    x0, y0, coreWidth, coreHeight, width, height, session->nativeScale);
+                return -8;
+            }
             if (!copyOutputTile(
                     output,
                     coreWidth,
@@ -337,6 +363,14 @@ Java_upscale_native_NcnnUpscaler_nativeProcess(
                     y0 * session->nativeScale,
                     coreWidth * session->nativeScale,
                     coreHeight * session->nativeScale)) {
+                // The network returned fewer pixels than the core needs (typically a model that
+                // crops a fixed border and a manifest padding smaller than that crop). Name the
+                // geometry so the mismatch is diagnosable from logcat alone.
+                __android_log_print(ANDROID_LOG_WARN, kTag,
+                    "tile output too small: out %dx%d (channels=%d), need >= %dx%d for core %dx%d at (%d,%d), padding=%d scale=%d",
+                    output.w, output.h, output.c,
+                    coreWidth * session->nativeScale, coreHeight * session->nativeScale,
+                    coreWidth, coreHeight, x0, y0, safePadding, session->nativeScale);
                 return -9;
             }
         }

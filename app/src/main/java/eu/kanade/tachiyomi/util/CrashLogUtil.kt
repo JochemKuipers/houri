@@ -46,7 +46,7 @@ class CrashLogUtil(
                 val report = eu.kanade.tachiyomi.crash.CrashReport.from(
                     throwable = exception ?: Throwable("Manual dump"),
                     thread = Thread.currentThread(),
-                    debugInfo = getDebugInfo(),
+                    debugInfo = eu.kanade.tachiyomi.crash.CrashDiagnostics.freshDebugInfo(context),
                     extensionsInfo = getExtensionsInfo(),
                 )
                 val previous = eu.kanade.tachiyomi.crash.CrashDiagnostics
@@ -54,7 +54,7 @@ class CrashLogUtil(
 
                 out.writeText(
                     buildString {
-                        appendLine("=== HOURI LOG DUMP ===")
+                        appendLine("=== HYOUKAN LOG DUMP ===")
                         appendLine("Timestamp: ${java.time.Instant.ofEpochMilli(timestamp)}")
                         appendLine("Process: ${android.os.Process.myPid()}")
                         appendLine()

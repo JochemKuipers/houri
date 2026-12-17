@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Animation
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.LibraryMusic
 import androidx.compose.material3.AlertDialog
@@ -35,6 +36,8 @@ import eu.kanade.tachiyomi.ui.reader.ChapterCompleteSoundPackManager
 import eu.kanade.tachiyomi.ui.reader.SoundTier
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderPreferences
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderSettingsViewModel
+import eu.kanade.tachiyomi.ui.reader.viewer.webgpu.PAGE_ENTRY_DURATION_MAX
+import eu.kanade.tachiyomi.ui.reader.viewer.webgpu.PAGE_ENTRY_DURATION_MIN
 import eu.kanade.tachiyomi.util.system.hasDisplayCutout
 import eu.kanade.tachiyomi.util.system.toast
 import tachiyomi.core.common.preference.toggle
@@ -286,6 +289,82 @@ internal fun GeneralPage(screenModel: ReaderSettingsViewModel) {
             label = stringResource(SYMR.strings.auto_webtoon_mode),
             pref = screenModel.preferences.useAutoWebtoon(),
         )
+
+        // KMK --> How continuous pages enter the viewport.
+        val entryAnimation by screenModel.preferences.pageEntryAnimation().collectAsState()
+        var showEntryAnimationDialog by remember { mutableStateOf(false) }
+        val entryAnimationLabel = stringResource(
+            when (entryAnimation) {
+                "NONE" -> KMR.strings.pref_page_entry_animation_none
+                "FADE_IN" -> KMR.strings.pref_page_entry_animation_fade_in
+                "GROW_IN" -> KMR.strings.pref_page_entry_animation_grow_in
+                "SLIDE_SIDE" -> KMR.strings.pref_page_entry_animation_slide_side
+                "TILES" -> KMR.strings.pref_page_entry_animation_tiles
+                "JIGSAW" -> KMR.strings.pref_page_entry_animation_jigsaw
+                "ASSEMBLER" -> KMR.strings.pref_page_entry_animation_assembler
+                "MASONRY" -> KMR.strings.pref_page_entry_animation_masonry
+                else -> KMR.strings.pref_page_entry_animation_connected_tile
+            },
+        )
+        IconItem(
+            label = stringResource(KMR.strings.pref_page_entry_animation, entryAnimationLabel),
+            icon = Icons.Outlined.Animation,
+            onClick = { showEntryAnimationDialog = true },
+        )
+        // KMK --> How long each entry style runs, as a percentage of its own timing.
+        val entryDuration by screenModel.preferences.pageEntryDuration().collectAsState()
+        SliderItem(
+            label = stringResource(KMR.strings.pref_page_entry_duration),
+            value = entryDuration,
+            valueRange = PAGE_ENTRY_DURATION_MIN..PAGE_ENTRY_DURATION_MAX,
+            steps = 14,
+            valueString = stringResource(
+                KMR.strings.pref_page_entry_duration_value,
+                entryDuration,
+            ),
+            onChange = { screenModel.preferences.pageEntryDuration().set(it) },
+            pillColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+        )
+        // KMK <--
+        if (showEntryAnimationDialog) {
+            val options = listOf(
+                "CONNECTED_TILE" to KMR.strings.pref_page_entry_animation_connected_tile,
+                "TILES" to KMR.strings.pref_page_entry_animation_tiles,
+                "JIGSAW" to KMR.strings.pref_page_entry_animation_jigsaw,
+                "ASSEMBLER" to KMR.strings.pref_page_entry_animation_assembler,
+                "MASONRY" to KMR.strings.pref_page_entry_animation_masonry,
+                "FADE_IN" to KMR.strings.pref_page_entry_animation_fade_in,
+                "GROW_IN" to KMR.strings.pref_page_entry_animation_grow_in,
+                "SLIDE_SIDE" to KMR.strings.pref_page_entry_animation_slide_side,
+                "NONE" to KMR.strings.pref_page_entry_animation_none,
+            )
+            AlertDialog(
+                onDismissRequest = { showEntryAnimationDialog = false },
+                title = { Text(text = stringResource(KMR.strings.pref_page_entry_animation_title)) },
+                text = {
+                    Column {
+                        options.forEach { (value, labelRes) ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .clickable {
+                                        screenModel.preferences.pageEntryAnimation().set(value)
+                                        showEntryAnimationDialog = false
+                                    },
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                RadioButton(selected = entryAnimation == value, onClick = null)
+                                Spacer(Modifier.width(MaterialTheme.padding.extraSmall))
+                                Text(text = stringResource(labelRes))
+                            }
+                        }
+                    }
+                },
+                confirmButton = {},
+            )
+        }
+        // KMK <--
     }
     // KMK <--
     // SY <--

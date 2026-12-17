@@ -14,6 +14,7 @@ import eu.kanade.tachiyomi.ui.reader.viewer.novel.NovelReaderTheme
 import eu.kanade.tachiyomi.ui.reader.viewer.novel.NovelScrollBridge
 import eu.kanade.tachiyomi.ui.reader.viewer.novel.NovelTypography
 import eu.kanade.tachiyomi.ui.reader.viewer.novel.NovelTypographyCss
+import eu.kanade.tachiyomi.ui.reader.viewer.novel.runNovelGrowthScript
 import mihon.core.archive.EpubArchiveUrls
 import mihon.core.archive.EpubDoctype
 import mihon.core.archive.EpubMimeSniff
@@ -24,6 +25,11 @@ import mihon.core.archive.plainTextOf
 import mihon.core.archive.stripImages
 import tachiyomi.source.local.io.LocalBookFolder
 import java.io.ByteArrayInputStream
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.yield
 
 private var failures = 0
 
@@ -63,6 +69,53 @@ private val REAL_SPINE_ITEM = """
 
 /** The document sits in `OEBPS/Text`, so `../style/main.css` has to resolve to `OEBPS/style/main.css`. */
 private const val BASE = "https://book.internal/OEBPS/Text/"
+
+/** Models two probes arriving after a growth script was queued but before its callback ran. */
+private fun checkGrowthRace(forward: Boolean) = runBlocking {
+    val scope = this
+    val direction = if (forward) "append" else "prepend"
+    val dom = mutableListOf(1)
+    val pending = mutableListOf<Pair<Int, () -> Unit>>()
+    var first = 1
+    var last = 1
+    var growthJob: Job? = null
+
+    fun growWindow() {
+        if (growthJob?.isActive == true) return
+        val position = if (forward) last + 1 else first - 1
+        growthJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            runNovelGrowthScript { onComplete ->
+                pending.add(
+                    position to {
+                        if (forward) {
+                            last = position
+                            dom.add(position)
+                        } else {
+                            first = position
+                            dom.add(0, position)
+                        }
+                        onComplete()
+                    },
+                )
+            }
+        }
+    }
+
+    growWindow()
+    growWindow()
+
+    val expectedPosition = if (forward) 2 else 0
+    check("$direction probe queues one section", pending.map { it.first }, listOf(expectedPosition))
+
+    pending.forEach { it.second() }
+    yield()
+
+    check(
+        "$direction callbacks leave strictly ordered unique segments",
+        dom,
+        if (forward) listOf(1, 2) else listOf(0, 1),
+    )
+}
 
 fun main() {
     val t = NovelTypography.DEFAULT
@@ -253,6 +306,43 @@ fun main() {
 
     check("fragment extracted", NovelContinuous.bodyFragment("<html><body>HELLO</body></html>"), "HELLO")
     check("fragment without a body is itself", NovelContinuous.bodyFragment("just text"), "just text")
+    // Window style dedup: the same publisher sheet rides every spine item, and re-applying it
+    // per appended segment restyles the whole window for no visible change.
+    val seenStyles = mutableSetOf<String>()
+    val styledDoc = "<html><head><style>p{color:red}</style><style>p{color:red}</style></head>" +
+        "<body><p>x</p></body></html>"
+    check(
+        "a repeated head style is applied once",
+        NovelContinuous.bodyFragment(styledDoc, seenStyles),
+        "<style>p{color:red}</style><p>x</p>",
+    )
+    check(
+        "a style applied in an earlier segment is not re-applied",
+        NovelContinuous.bodyFragment(styledDoc, seenStyles),
+        "<p>x</p>",
+    )
+    check(
+        "without a set every style is kept",
+        NovelContinuous.bodyFragment(styledDoc),
+        "<style>p{color:red}</style><style>p{color:red}</style><p>x</p>",
+    )
+    // Probe pacing: one round trip in flight, no more often than the interval.
+    val pacer = NovelContinuous.ProbePacer(intervalMs = 150)
+    checkTrue("the first probe runs", pacer.request(1_000))
+    check("a probe in flight blocks the next", pacer.request(2_000), false)
+    pacer.answered()
+    check("the interval still throttles after an answer", pacer.request(1_100), false)
+    check("a probe runs once the interval passed", pacer.request(1_151), true)
+    pacer.answered()
+    pacer.reset()
+    check("a reset lets the next document probe at once", pacer.request(1_160), true)
+    check("a probe in flight blocks the next", pacer.request(1_400), false)
+    pacer.reset()
+    check(
+        "a reset drops a lost in-flight probe so probes cannot stall",
+        pacer.request(1_401),
+        true,
+    )
 
     // ---------------- paged mode: a different document, not a different stylesheet call ----------------
     // A paged document carries the column box and the KmkPaged bridge beside the scroll bridge;
@@ -330,6 +420,7 @@ fun main() {
         NovelChapterPage.parseContinuous("""{"pf":null,"n":11}""") == null,
     )
     contains("continuous probe emits page fraction", NovelContinuous.PROBE, "pf: pf")
+    contains("continuous short segment counts as fully visible", NovelContinuous.PROBE, "var f = h <= viewport ? 1 :")
     contains("continuous probe emits page total", NovelContinuous.PROBE, "n: pages")
     contains("continuous page range excludes the viewport", NovelContinuous.PROBE, "h - viewport")
     contains("paged bridge publishes reflow totals", NovelPageLayout.PAGED_BRIDGE_SCRIPT, "onPaged")
@@ -425,16 +516,24 @@ fun main() {
     checkTrue("a fresh append answer is kept", !NovelContinuous.isStale("true"))
     checkTrue("no answer is kept", !NovelContinuous.isStale(null))
 
+    // The host's growth job must remain active until the asynchronous WebView callback lands.
+    // Otherwise a second probe chooses the same boundary and the reader walks the section twice.
+    checkGrowthRace(forward = true)
+    checkGrowthRace(forward = false)
+
     // ---------------- inlining: the book's resources travel inside the document ----------------
     // A fetcher that knows the archive: plate.jpg and main.css resolve (the css in turn names
     // bg.png), missing.png does not exist, and example.com is not this book's to copy.
     val inlineDoc = (
         "<html><head>" +
             """<link rel="stylesheet" type="text/css" href="../style/main.css" />""" +
+            """<style>p { background: url(../images/bg.png) }</style>""" +
             "</head><body>" +
             """<p>hi</p><img src="../images/plate.jpg" />""" +
             """<img src="../images/missing.png" />""" +
             """<img src="https://example.com/x.jpg" />""" +
+            """<img srcset="../images/plate.jpg 1x, ../images/missing.png 2x, https://example.com/y.jpg 3x" />""" +
+            """<picture><source srcset="../images/plate.jpg 1x" /><img src="../images/plate.jpg" /></picture>""" +
             """<image xlink:href="cover.svg" />""" +
             "</body></html>"
         )
@@ -467,6 +566,21 @@ fun main() {
     )
     contains("external image untouched", inlined, """src="https://example.com/x.jpg"""")
     containsTrue("svg image inlined", inlined, """xlink:href="data:image/svg+xml;base64,""")
+    // srcset is what the engine picks from before src: every candidate resolves like src, so an
+    // appended fragment cannot leave them pointing at the live document's directory.
+    containsTrue("srcset candidate inlined", inlined, """srcset="data:image/jpeg;base64,/9j/ 1x""")
+    contains(
+        "srcset archive candidate re-pointed absolute",
+        inlined,
+        """https://book.internal/OEBPS/images/missing.png 2x""",
+    )
+    contains("srcset external candidate kept", inlined, """https://example.com/y.jpg 3x""")
+    containsTrue("source srcset inlined", inlined, """<source srcset="data:image/jpeg;base64,/9j/ 1x" />""")
+    containsTrue(
+        "inline style url inlined against the document",
+        inlined,
+        """<style>p { background: url(data:image/png;base64,iVBOR""",
+    )
 
     // The same, in a *fragment*: the continuous window's appends carry body markup with no base,
     // which is exactly where the relative spelling went wrong.
@@ -547,6 +661,12 @@ fun main() {
     val script = NovelScrollBridge.BRIDGE_SCRIPT
     checkTrue("bridge guards against double install", script.contains("if (window.KmkReader) return"))
     checkTrue("bridge exposes fraction", script.contains("fraction"))
+    contains("a continuous document that fits the viewport counts as fully visible", script, "if (max <= 0) return 1;")
+    contains(
+        "a paged document with one screen counts as fully visible",
+        NovelPageLayout.PAGED_BRIDGE_SCRIPT,
+        "if (self.screens < 2) return 1;",
+    )
     // Turning no longer goes through the bridge — see NovelScrollBridge's own doc for the reported
     // failure that ended that — so what it carries now is exactly the measurements only the laid-out
     // document can answer. Scrolling among them would be the first step back to a tap that can
